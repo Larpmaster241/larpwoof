@@ -167,16 +167,32 @@ const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// is a host GPU, marking the draw state dirty unless `reset` is skipping
+/// a redundant clear on a recycled spare.
+#[inline]
+fn with_state_raw(
+    this: This,
+    mark_used: bool,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if mark_used {
+        guard.mark_used();
+    }
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -254,6 +270,7 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -306,14 +323,90 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
 /// Draw states of lists that have run, cleared (`State::clear`), for the
-/// title's lists whose state goes with their submission ([`detach`]): a
-/// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// title's lists whose state goes with their submission ([`detach`]). The
+/// pool is bounded by state count and estimated retained payload capacity
+/// (not an exact process-RAM cap).
+// Derived from per-container `KEEP_BYTES` (~30 containers * 256 KiB ~= 8 MiB
+// plus `Built` scratch), so heavy warm states stay pooled while extreme
+// multi-megabyte outliers are dropped rather than pinned across frames.
+const SPARE_STATE_PAYLOAD_BYTES_MOST: usize = 16 << 20;
+const SPARE_STATES_PAYLOAD_BYTES_MOST: usize = 64 << 20;
+
+#[derive(Default)]
+struct SpareStates {
+    states: Vec<(crate::draw::State, usize)>,
+    payload_bytes: usize,
+    over_budget_drops: u64,
+}
+
+impl SpareStates {
+    fn take(&mut self) -> Option<crate::draw::State> {
+        let (state, bytes) = self.states.pop()?;
+        self.payload_bytes -= bytes;
+        Some(state)
+    }
+
+    fn keep(&mut self, state: crate::draw::State, bytes: usize) -> Result<(), crate::draw::State> {
+        if bytes > SPARE_STATE_PAYLOAD_BYTES_MOST
+            || self.states.len() >= IDLE_MOST.0
+            || self.payload_bytes.saturating_add(bytes) > SPARE_STATES_PAYLOAD_BYTES_MOST
+        {
+            self.over_budget_drops += 1;
+            return Err(state);
+        }
+        self.payload_bytes += bytes;
+        self.states.push((state, bytes));
+        Ok(())
+    }
+}
+
+static SPARE_STATES: std::sync::Mutex<SpareStates> = std::sync::Mutex::new(SpareStates {
+    states: Vec::new(),
+    payload_bytes: 0,
+    over_budget_drops: 0,
+});
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    SPARE_STATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default()
+}
+
+/// Keeps only states within the pool's count and estimated payload bounds,
+/// sizing outside `SPARE_STATES` and locking once per batch. Rejected states are
+/// dropped after releasing the mutex so heap freeing never extends the critical section.
+fn keep_spare_states(states: impl IntoIterator<Item = crate::draw::State>) {
+    let sized: Vec<_> = states
+        .into_iter()
+        .map(|state| {
+            let bytes = state.estimated_payload_bytes();
+            (state, bytes)
+        })
+        .collect();
+    if sized.is_empty() {
+        return;
+    }
+    let mut rejected = Vec::new();
+    {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for (state, bytes) in sized {
+            if let Err(over) = spare.keep(state, bytes) {
+                rejected.push(over);
+            }
+        }
+    }
+    if !rejected.is_empty() {
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::SpareStatesOver, rejected.len() as u64);
+    }
+    drop(rejected);
+}
+
+fn keep_spare_state(state: crate::draw::State) {
+    keep_spare_states(std::iter::once(state));
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -367,7 +460,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                state.clear_for_recycle();
                 states.push(state);
             }
             drop(_uploads);
@@ -387,14 +480,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             projected += 1;
         }
         if !states.is_empty() {
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
-                }
-            }
+            keep_spare_states(states);
         }
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -414,13 +500,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            state.clear_for_recycle();
+            state.clear_for_recycle();
+            keep_spare_state(state);
         }
-        drop(_uploads);
         if !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
@@ -971,6 +1054,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         return E_INVALIDARG;
     }
     larp_tracy::title_thread_name("title: records lists");
+    crate::host::recording_thread();
+    recording_priority();
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
@@ -993,13 +1078,159 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state(this, |host, state| {
+    with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
     S_OK
+}
+
+/// The title's recording threads (`LARP_OPT_RECORD_PRIORITY`, opt-in): a
+/// thread that resets one of the title's lists, below
+/// `THREAD_PRIORITY_HIGHEST`, is raised to it for as long as the setting
+/// asks, and put back to the priority it had when it no longer does.
+///
+/// The title runs its fourteen job threads at `HIGHEST` and the threads
+/// that record its lists at `NORMAL`. On the console each has a processor
+/// of its own; on a host with fewer cores than the title keeps busy (an
+/// 8-core Ryzen 7 3700X: the process held ~92% of all 16 hardware threads
+/// in the city) the scheduler lets any ready job thread go first, and the
+/// long recording tasks at the end of a frame wait. Measured there
+/// (RTX 3080, A/B/A/B, frame time against draws): 2.3 ms less a frame
+/// (+-0.45). Only the recording threads are touched: a thread already at
+/// `HIGHEST` or above (the render thread) is left as it is, and nothing is
+/// ever lowered below where it was.
+///
+/// `1` (or `on`) raises them for the run; `ab` switches the setting at
+/// every frame-rate line of the log, which then says which way the frames
+/// above it ran, for an A/B measurement in one run; unset, `0` or anything
+/// else leaves every thread as the title made it.
+///
+/// On native Windows D3D12 (RTX 4070, Ryzen 5 7600) the card's busy share
+/// went from 78% to 91%, and the frame from 35.6 ms to 34.0 ms, in the
+/// same scene (7,185 and 7,855 draws a frame); before it the card sat
+/// idle about 9 ms a frame waiting for a submission the CPU had not sent.
+fn recording_priority() {
+    let mode = crate::perf_flags::opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    let want = record_priority_wanted(mode);
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        /// Not looked at yet.
+        const UNSEEN: i32 = i32::MIN;
+        /// At `HIGHEST` or above already, or its priority unreadable: left
+        /// as it is for the run.
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            /// `UNSEEN`, `LEFT`, or the priority the thread had when it was
+            /// raised.
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            /// Whether this thread was named in the log yet.
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    // `THREAD_PRIORITY_ERROR_RETURN` is i32::MAX: left alone.
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    // Once a thread (eight at most): which threads these
+                    // are, for a trace of the scheduler beside the log.
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// `LARP_OPT_RECORD_PRIORITY=ab`: whether the recording threads run raised
+/// until the next frame-rate line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the recording threads are to run raised now ([`recording_priority`]),
+/// for a setting `mode` ([`crate::perf_flags::opt_record_priority`]).
+fn record_priority_wanted(mode: u8) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+mod record_priority_tests {
+    use super::{RECORD_PRIORITY_PHASE, record_priority_wanted};
+    use std::sync::atomic::Ordering;
+
+    /// Runs `f` with the `ab` phase set to `phase`, then puts the phase back.
+    fn with_phase<R>(phase: bool, f: impl FnOnce() -> R) -> R {
+        let was = RECORD_PRIORITY_PHASE.swap(phase, Ordering::Relaxed);
+        let out = f();
+        RECORD_PRIORITY_PHASE.store(was, Ordering::Relaxed);
+        out
+    }
+
+    #[test]
+    fn unset_never_raises() {
+        assert!(!record_priority_wanted(0));
+        // The `ab` phase must not leak into a setting that does not ask for it.
+        assert!(with_phase(true, || !record_priority_wanted(0)));
+    }
+
+    #[test]
+    fn on_always_raises() {
+        assert!(record_priority_wanted(1));
+        assert!(with_phase(false, || record_priority_wanted(1)));
+    }
+
+    #[test]
+    fn ab_follows_the_frame_rate_lines() {
+        assert!(!with_phase(false, || record_priority_wanted(2)));
+        assert!(with_phase(true, || record_priority_wanted(2)));
+    }
+}
+
+/// At each frame-rate line of the log: with `LARP_OPT_RECORD_PRIORITY=ab`,
+/// says how the recording threads ran over its frames and switches for the
+/// next ones (each thread follows at its next list reset).
+pub(crate) fn record_priority_line() {
+    if crate::perf_flags::record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (LARP_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1017,9 +1248,12 @@ pub(crate) struct Barrier {
 
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// pushed to `transitions`, recorded by the caller as the texture barriers
+/// they stand for (`crate::barriers::title_transitions`).
+fn host_barrier(
+    b: &Barrier,
+    transitions: &mut Vec<crate::barriers::Transition>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -1038,7 +1272,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             if crate::resource::host_side(b.first).is_some() {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+                transitions.push(crate::barriers::Transition {
+                    resource: b.first as usize,
+                    subresource,
+                    before,
+                    after: b.last as u32,
+                });
             }
             None
         }
@@ -1091,10 +1330,19 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        thread_local! {
+            static TRANSITIONS: std::cell::RefCell<Vec<crate::barriers::Transition>> =
+                Default::default();
+        }
+        let mut host: Vec<Barrier> = TRANSITIONS.with_borrow_mut(|transitions| {
+            transitions.clear();
+            let host = barriers
+                .iter()
+                .filter_map(|b| host_barrier(b, transitions))
+                .collect();
+            crate::barriers::title_transitions(list, transitions);
+            host
+        });
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1216,7 +1464,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&from.buffer, &to.buffer]);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1233,14 +1481,13 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&from.buffer, &to.buffer]);
     true
 }
 
@@ -1281,6 +1528,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
+    use windows::core::Interface;
     let Some(list) = host_list(this) else {
         return;
     };
@@ -1288,7 +1536,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
     ) {
-        if unlike(dst, src) {
+        if to.as_raw() == from.as_raw() || unlike(dst, src) {
             return;
         }
         // A source the title fills holds what its statements put there
@@ -1423,6 +1671,13 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        if dst.kind == 0
+            && src.kind == 0
+            && to.as_raw() == texture.as_raw()
+            && dst.footprint.offset as u32 == src.footprint.offset as u32
+        {
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1494,7 +1749,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&shadow.buffer]);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1581,7 +1836,7 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyBefore, &[&buffer]);
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1590,7 +1845,7 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        crate::barriers::wait_buffers(list, crate::barriers::Wait::CopyAfter, &[&buffer]);
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
@@ -1696,11 +1951,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1718,7 +1970,7 @@ extern "system" fn resolve(
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1726,7 +1978,7 @@ extern "system" fn resolve(
                     right: a.Width.min(b.Width) as i32,
                     bottom: a.Height.min(b.Height) as i32,
                 };
-                list1.ResolveSubresourceRegion(
+                list.list7.ResolveSubresourceRegion(
                     to,
                     dst_sub,
                     0,
@@ -1841,12 +2093,360 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let clear_flags = flags as i32 & 3;
+    if clear_flags == 0 {
+        return;
+    }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
     };
+}
+
+fn resource_allows_uav(resource: This) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let Some((copy, twin)) = crate::resource::host_side(resource) else {
+        return false;
+    };
+    copy.flags() & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32) != 0 || twin.is_some()
+}
+
+fn resolve_clear_uav_from(
+    view: Option<crate::descriptor::View>,
+    resource: This,
+    allow_resource_uav: impl Fn(This) -> bool,
+    resolve_placed: impl FnOnce(&crate::descriptor::View) -> Option<crate::descriptor::View>,
+) -> Option<(crate::descriptor::View, This)> {
+    const BUFFER: u32 = 1;
+    let resolved = view.or_else(|| {
+        (!resource.is_null() && allow_resource_uav(resource))
+            .then_some(crate::descriptor::View::Unordered(resource as usize, 0, None))
+    })?;
+    match resolved {
+        crate::descriptor::View::Placed(true, res, desc) if res[0] != BUFFER => {
+            if !resource.is_null() && allow_resource_uav(resource) {
+                let words = crate::descriptor::host::placed_uav_desc_words(&res, &desc)?;
+                return Some((crate::descriptor::View::Unordered(resource as usize, 0, Some(words)), resource));
+            }
+            let placed = resolve_placed(&resolved)?;
+            let track = match placed {
+                crate::descriptor::View::Unordered(r, ..) => r as This,
+                _ => return None,
+            };
+            Some((placed, track))
+        }
+        crate::descriptor::View::Placed(true, ..) => Some((resolved, resource)),
+        crate::descriptor::View::Unordered(r, ..) => {
+            let track = if !resource.is_null() { resource } else { r as This };
+            Some((resolved, track))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_clear_uav_view(cpu: u64, gpu: u64, resource: This) -> Option<(crate::descriptor::View, This)> {
+    let view = crate::descriptor::view(cpu)
+        .or_else(|| crate::descriptor::view(gpu))
+        .filter(|v| matches!(v, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)));
+    resolve_clear_uav_from(view, resource, resource_allows_uav, crate::descriptor::host::placed_texture)
+}
+
+fn note_uav_clear_use(
+    list: &crate::host::HostList,
+    view: &crate::descriptor::View,
+    track: This,
+    host_res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    if !track.is_null()
+        && let Some((copy, twin)) = crate::resource::host_side(track)
+    {
+        list.uses(track, &copy, UNORDERED_ACCESS);
+        if let Some(twin) = twin {
+            list.holds_twin(&twin);
+        }
+    } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
+        shadow.refresh(list, addr, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+        shadow.gpu_writes(list, addr, len);
+    }
+    list.keep(host_res);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_uav_with<T>(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [T; 4],
+    count: u32,
+    rects: *const Rect,
+    record_clear: impl FnOnce(
+        &crate::host::HostList,
+        windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+        windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        &[T; 4],
+        &[windows::Win32::Foundation::RECT],
+    ),
+) {
+    // SAFETY: the title passes four scalar clear values (null is tolerated).
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    if count > 0 && rects.is_null() {
+        return;
+    }
+    let Some(_list) = host_list(this) else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((view, track)) = resolve_clear_uav_view(cpu, gpu, resource) else {
+        return;
+    };
+    let host_cpu = host.uav_slot();
+    let Some(host_res) = crate::descriptor::host::make_uav(&view, host_cpu) else {
+        return;
+    };
+    let rects = if count > 0 && !rects.is_null() {
+        // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    with_state(this, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, track, &host_res);
+        record_clear(list, host_gpu, host_cpu, &host_res, values, &rects);
+    });
+}
+
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav uint");
+    clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, host_res, values, rects);
+        }
+    });
+}
+
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav float");
+    clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, host_res, values, rects);
+        }
+    });
+}
+
+#[repr(C)]
+struct DiscardRegion {
+    num_rects: u32,
+    rects: *const Rect,
+    first_subresource: u32,
+    num_subresources: u32,
+}
+
+fn clamp_discard_region(r: &DiscardRegion, total: u32) -> Option<(windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION, bool)> {
+    if (r.num_rects > 0) != (!r.rects.is_null()) || r.num_subresources == 0 || r.first_subresource >= total {
+        return None;
+    }
+    let has_rects = r.num_rects > 0;
+    let num_subresources = r.num_subresources.min(total - r.first_subresource);
+    Some((
+        windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
+            NumRects: r.num_rects,
+            pRects: r.rects.cast(),
+            FirstSubresource: r.first_subresource,
+            NumSubresources: num_subresources,
+        },
+        has_rects,
+    ))
+}
+
+fn discard_subresource_ranges(first: u32, count: u32, total: u32) -> Vec<[u32; 6]> {
+    if first == 0 && count >= total {
+        vec![[u32::MAX, 0, 0, 0, 0, 0]]
+    } else {
+        let end = first.saturating_add(count).min(total);
+        (first..end).map(|s| [s, 0, 0, 0, 0, 0]).collect()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiscardStep {
+    Api { first: u32, count: u32, whole: bool },
+    Barriers(Vec<([u32; 6], u32)>),
+}
+
+fn is_writable_discard_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        crate::barriers::LAYOUT_RENDER_TARGET
+            | crate::barriers::LAYOUT_UNORDERED_ACCESS
+            | crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE
+    )
+}
+
+fn plan_discard(
+    layouts: &crate::resource::Layouts,
+    first: u32,
+    count: u32,
+    total: u32,
+    region_is_null: bool,
+    has_rects: bool,
+) -> Vec<DiscardStep> {
+    if count == 0 || first >= total || count > total - first {
+        return Vec::new();
+    }
+    if let Some(layout) = layouts.uniform_in(first, count) {
+        if is_writable_discard_layout(layout) {
+            return vec![DiscardStep::Api {
+                first,
+                count,
+                whole: region_is_null,
+            }];
+        }
+        if layout != crate::barriers::LAYOUT_UNDEFINED && !has_rects {
+            let barriers = discard_subresource_ranges(first, count, total)
+                .into_iter()
+                .map(|sub| (sub, layout))
+                .collect();
+            return vec![DiscardStep::Barriers(barriers)];
+        }
+        return Vec::new();
+    }
+
+    let mut steps = Vec::new();
+    let mut barriers = Vec::new();
+    let mut run: Option<(u32, u32)> = None;
+    for s in first..first + count {
+        let Some(layout) = layouts.layout_of(s) else {
+            continue;
+        };
+        if is_writable_discard_layout(layout) {
+            run = match run {
+                Some((start, len)) => Some((start, len + 1)),
+                None => Some((s, 1)),
+            };
+        } else {
+            if let Some((start, len)) = run.take() {
+                steps.push(DiscardStep::Api {
+                    first: start,
+                    count: len,
+                    whole: false,
+                });
+            }
+            if layout != crate::barriers::LAYOUT_UNDEFINED && !has_rects {
+                barriers.push(([s, 0, 0, 0, 0, 0], layout));
+            }
+        }
+    }
+    if let Some((start, len)) = run {
+        steps.push(DiscardStep::Api {
+            first: start,
+            count: len,
+            whole: false,
+        });
+    }
+    if !barriers.is_empty() {
+        steps.push(DiscardStep::Barriers(barriers));
+    }
+    steps
+}
+
+extern "system" fn discard_resource(
+    this: This,
+    resource: This,
+    region: *const DiscardRegion,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DISCARD_REGION, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let _zone = larp_tracy::zone_fine!("list: discard resource");
+    let (Some(list), Some(copy)) =
+        (host_list(this), (!resource.is_null()).then(|| crate::resource::host_copy(resource)).flatten())
+    else {
+        return;
+    };
+    if copy.rest().is_some() {
+        return;
+    }
+    let allow = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) as u32;
+    if copy.flags() & allow == 0 {
+        return;
+    }
+    // Reuse `resource::shape_of(&texture, &desc)` cached on `HostTexture` (`[mips, slices, planes]`).
+    let Some(total) = crate::resource::subresource_total(copy.shape()) else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+    let mut clamped: Option<D3D12_DISCARD_REGION> = None;
+    let mut has_rects = false;
+    let (first, count) = if !region.is_null() {
+        // SAFETY: the title passes a `DiscardRegion`.
+        let Some((c, rects)) = clamp_discard_region(unsafe { &*region }, total) else {
+            return;
+        };
+        let range = (c.FirstSubresource, c.NumSubresources);
+        clamped = Some(c);
+        has_rects = rects;
+        range
+    } else {
+        (0, total)
+    };
+    let layouts = list.layouts_now(&copy);
+    let steps = plan_discard(&layouts, first, count, total, region.is_null(), has_rects);
+    if steps.is_empty() {
+        return;
+    }
+    list.keep(&copy.texture);
+    for step in steps {
+        match step {
+            DiscardStep::Api { first, count, whole } => {
+                let sub_region = (!whole).then(|| D3D12_DISCARD_REGION {
+                    NumRects: clamped.as_ref().map_or(0, |c| c.NumRects),
+                    pRects: clamped.as_ref().map_or(std::ptr::null(), |c| c.pRects),
+                    FirstSubresource: first,
+                    NumSubresources: count,
+                });
+                // SAFETY: an open list, a live discardable texture with target subresources in a writable layout, and validated region.
+                unsafe { list.list.DiscardResource(&copy.texture, sub_region.as_ref().map(std::ptr::from_ref)) };
+            }
+            DiscardStep::Barriers(subs) => {
+                crate::barriers::discard_textures_with_layouts(list, &copy.texture, &subs);
+            }
+        }
+    }
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
@@ -1970,7 +2570,7 @@ extern "system" fn resolve_queries(
         return;
     };
     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
-        if offset + at.len() as u64 * 8 > size {
+        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
             return;
         }
         if let Some(list) = host_list(this) {
@@ -1990,7 +2590,7 @@ extern "system" fn resolve_queries(
         PIPELINE_STATISTICS => (Written::Value(0), 88),
         _ => (Written::Value(0), 16),
     };
-    if offset + u64::from(count) * bytes > size {
+    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
         return;
     }
     for i in 0..u64::from(count) {
@@ -2380,6 +2980,47 @@ fn count_draw() {
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
+/// Checked alignment and bounds test for `ResolveQueryData`:
+/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
+/// `offset + count * elem_bytes <= size`.
+fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
+    if !offset.is_multiple_of(8) {
+        return false;
+    }
+    count
+        .checked_mul(elem_bytes)
+        .and_then(|total| offset.checked_add(total))
+        .is_some_and(|end| end <= size)
+}
+
+/// The byte range read by the supported single-argument host signatures.
+/// Padded records are allowed, but each record must contain its argument and
+/// stay 4-byte aligned.
+fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
+    let [[kind, ..]] = args else {
+        return None;
+    };
+    let minimum = match *kind {
+        0 => 16,             // draw
+        1 => 20,             // indexed draw
+        2 | 10 | 105 => 12,  // dispatch, mesh, single-pass dispatch
+        _ => return None,
+    };
+    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
+        .then(|| u64::from(stride) * u64::from(max))
+}
+
+/// Validates an indirect arguments or count buffer offset and byte extent
+/// against the buffer's own size without integer overflow.
+fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
+        return None;
+    }
+    let address = base.checked_add(offset)?;
+    address.checked_add(bytes)?;
+    Some(address)
+}
+
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
 /// offset)`. The title's signatures (title+0x2479466)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
@@ -2400,11 +3041,18 @@ extern "system" fn execute_indirect(
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
+    if max == 0 {
+        return;
+    }
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
+        crate::resource::buffer_bytes(arguments)
+            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
+    });
+    let counter = crate::resource::buffer_bytes(count)
+        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
     let mut ran = false;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
@@ -2829,7 +3477,7 @@ extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 55] = [
+const METHODS: [(usize, *const ()); 58] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2870,6 +3518,9 @@ const METHODS: [(usize, *const ()); 55] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
+    (55, discard_resource as *const ()),          // 0x1b8
     (56, set_marker as *const ()),                // 0x1c0 PIX SetMarker
     (57, begin_event as *const ()),               // 0x1c8 PIX BeginEvent
     (58, end_event as *const ()),                 // 0x1d0 PIX EndEvent
@@ -2961,6 +3612,207 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod discard_and_uav_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_discard_region_validates_rects_and_subresources() {
+        let r = Rect { left: 0, top: 0, right: 4, bottom: 4 };
+        let empty = DiscardRegion { num_rects: 1, rects: std::ptr::null(), first_subresource: 0, num_subresources: 1 };
+        assert!(clamp_discard_region(&empty, 4).is_none());
+
+        let dangling = DiscardRegion { num_rects: 0, rects: &r, first_subresource: 0, num_subresources: 1 };
+        assert!(clamp_discard_region(&dangling, 4).is_none());
+
+        let oob = DiscardRegion { num_rects: 0, rects: std::ptr::null(), first_subresource: 4, num_subresources: 1 };
+        assert!(clamp_discard_region(&oob, 4).is_none());
+
+        let zero_subs = DiscardRegion { num_rects: 0, rects: std::ptr::null(), first_subresource: 0, num_subresources: 0 };
+        assert!(clamp_discard_region(&zero_subs, 4).is_none());
+
+        let valid = DiscardRegion { num_rects: 1, rects: &r, first_subresource: 2, num_subresources: 10 };
+        let (clamped, has_rects) = clamp_discard_region(&valid, 4).unwrap();
+        assert!(has_rects);
+        assert_eq!(clamped.FirstSubresource, 2);
+        assert_eq!(clamped.NumSubresources, 2);
+        assert_eq!(discard_subresource_ranges(0, 4, 4), vec![[u32::MAX, 0, 0, 0, 0, 0]]);
+        assert_eq!(discard_subresource_ranges(1, 2, 4), vec![[1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn discard_multi_plane_depth_stencil_accounts_for_planes_and_clamping() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        };
+        // Multi-plane depth/stencil format (e.g. D24S8): 3 mips x 2 slices x 2 planes = 12 subresources.
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 2,
+            MipLevels: 3,
+            ..Default::default()
+        };
+        let shape = crate::resource::texture_shape_with_planes(&desc, 2);
+        assert_eq!(shape, [3, 2, 2]);
+        let total = crate::resource::subresource_total(shape).unwrap();
+        assert_eq!(total, 12);
+
+        // Region targeting stencil plane (plane 1 -> subresources 6..12, starting at mip 1 slice 0 plane 1 = 7).
+        let stencil_region = DiscardRegion {
+            num_rects: 0,
+            rects: std::ptr::null(),
+            first_subresource: 7,
+            num_subresources: 5,
+        };
+        let (clamped_stencil, has_rects) = clamp_discard_region(&stencil_region, total).unwrap();
+        assert!(!has_rects);
+        assert_eq!(clamped_stencil.FirstSubresource, 7);
+        assert_eq!(clamped_stencil.NumSubresources, 5);
+
+        // Out-of-range clamping across mips/slices/planes boundaries.
+        let oob_plane = DiscardRegion {
+            num_rects: 0,
+            rects: std::ptr::null(),
+            first_subresource: 12,
+            num_subresources: 1,
+        };
+        assert!(clamp_discard_region(&oob_plane, total).is_none());
+
+        let clamp_across_planes = DiscardRegion {
+            num_rects: 0,
+            rects: std::ptr::null(),
+            first_subresource: 9,
+            num_subresources: 100,
+        };
+        let (clamped_tail, _) = clamp_discard_region(&clamp_across_planes, total).unwrap();
+        assert_eq!(clamped_tail.FirstSubresource, 9);
+        assert_eq!(clamped_tail.NumSubresources, 3);
+
+        // Full-resource discard & mixed plane layouts.
+        let mut layouts = crate::resource::Layouts::new(crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE);
+        assert_eq!(
+            plan_discard(&layouts, 0, total, total, true, false),
+            vec![DiscardStep::Api { first: 0, count: 12, whole: true }]
+        );
+
+        // Plane 1 (stencil, 6..12) moved to common while plane 0 (depth, 0..6) stays DEPTH_STENCIL_WRITE.
+        layouts.apply(shape, [0, 3, 0, 2, 1, 1], crate::barriers::LAYOUT_COMMON);
+        assert_eq!(
+            plan_discard(&layouts, 6, 6, total, false, false),
+            vec![DiscardStep::Barriers((6..12).map(|s| ([s, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COMMON)).collect())]
+        );
+        assert_eq!(
+            plan_discard(&layouts, 0, total, total, true, false),
+            vec![
+                DiscardStep::Api { first: 0, count: 6, whole: false },
+                DiscardStep::Barriers((6..12).map(|s| ([s, 0, 0, 0, 0, 0], crate::barriers::LAYOUT_COMMON)).collect()),
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_uav_resolves_placed_2d_and_3d_texture_uavs_with_tracking() {
+        let addr2d = 0x0000_6B00_1000_0000u64;
+        let mut res2d = [0u32; 14];
+        res2d[0] = 3; // TEXTURE2D
+        res2d[4] = 32;
+        res2d[6] = 32;
+        res2d[7] = (1 << 16) | 1;
+        res2d[8] = 28; // R8G8B8A8_UNORM
+        res2d[9] = 1;
+        let mut desc2d = [0u32; 16];
+        desc2d[0] = 28;
+        desc2d[1] = 4; // D3D12_UAV_DIMENSION_TEXTURE2D
+        desc2d[10] = addr2d as u32;
+        desc2d[11] = (addr2d >> 32) as u32;
+        let placed2d = crate::descriptor::View::Placed(true, res2d, desc2d);
+
+        // Null pResource resolves via placed_texture and tracks the resolved resource.
+        let (resolved2d, track2d) = resolve_clear_uav_from(
+            Some(placed2d.clone()),
+            std::ptr::null(),
+            |_| false,
+            crate::descriptor::host::placed_texture,
+        )
+        .expect("placed 2D texture UAV must resolve");
+        assert!(!track2d.is_null());
+        assert!(crate::resource::is_resource(track2d));
+        assert!(matches!(resolved2d, crate::descriptor::View::Unordered(r, 0, Some(_)) if r == track2d as usize));
+
+        // Placed 3D texture UAV with null pResource resolves and tracks the 3D resource.
+        let addr3d = 0x0000_6B00_2000_0000u64;
+        let mut res3d = [0u32; 14];
+        res3d[0] = 4; // TEXTURE3D
+        res3d[4] = 16;
+        res3d[6] = 16;
+        res3d[7] = (2 << 16) | 8;
+        res3d[8] = 10; // R16G16B16A16_FLOAT
+        res3d[9] = 1;
+        let mut desc3d = [0u32; 16];
+        desc3d[0] = 10;
+        desc3d[1] = 8; // D3D12_UAV_DIMENSION_TEXTURE3D
+        desc3d[2] = 0;
+        desc3d[3] = 1;
+        desc3d[4] = 4;
+        desc3d[10] = addr3d as u32;
+        desc3d[11] = (addr3d >> 32) as u32;
+        let placed3d = crate::descriptor::View::Placed(true, res3d, desc3d);
+
+        let (resolved3d, track3d) = resolve_clear_uav_from(
+            Some(placed3d.clone()),
+            std::ptr::null(),
+            |_| false,
+            crate::descriptor::host::placed_texture,
+        )
+        .expect("placed 3D texture UAV must resolve");
+        assert!(!track3d.is_null());
+        assert!(crate::resource::is_resource(track3d));
+        assert!(matches!(resolved3d, crate::descriptor::View::Unordered(r, 0, Some(_)) if r == track3d as usize));
+
+        // Explicit UAV-capable pResource is preferred directly for clear + tracking.
+        let explicit = 0xABCD_0000usize as This;
+        let (resolved_explicit, track_explicit) = resolve_clear_uav_from(
+            Some(placed3d),
+            explicit,
+            |r| r == explicit,
+            |_| panic!("should not allocate placed texture when explicit UAV resource is valid"),
+        )
+        .expect("explicit UAV resource must resolve directly");
+        assert_eq!(track_explicit, explicit);
+        assert!(matches!(resolved_explicit, crate::descriptor::View::Unordered(r, 0, Some(_)) if r == explicit as usize));
+
+        // Placed buffer UAV keeps View::Placed(true, ..) for buffer_copy tracking.
+        let mut buf_res = [0u32; 14];
+        buf_res[0] = 1;
+        let placed_buf = crate::descriptor::View::Placed(true, buf_res, desc2d);
+        let (resolved_buf, track_buf) = resolve_clear_uav_from(
+            Some(placed_buf.clone()),
+            std::ptr::null(),
+            |_| false,
+            |_| panic!("buffer UAV must not hit placed_texture"),
+        )
+        .expect("placed buffer UAV resolves");
+        assert!(track_buf.is_null());
+        assert_eq!(resolved_buf, placed_buf);
+    }
+
+    #[test]
+    fn list_vtable_maps_clear_uav_and_discard_below_newer_shift() {
+        assert_eq!(newer_slot(53), 53);
+        assert_eq!(newer_slot(54), 54);
+        assert_eq!(newer_slot(55), 55);
+        assert_eq!(newer_slot(59), 61);
+        assert_eq!(LIST_FUNCTIONS.0[53], clear_uav_uint as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[54], clear_uav_float as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[55], discard_resource as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[53], clear_uav_uint as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[54], clear_uav_float as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[55], discard_resource as *const ());
+    }
+}
 
 #[cfg(test)]
 mod pix_table_tests {
@@ -3219,5 +4071,104 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod spec_guard_tests {
+    use super::{indirect_buffer_address, indirect_record_bytes, resolve_range_fits};
+
+    #[test]
+    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
+        assert!(resolve_range_fits(0, 4, 8, 32));
+        assert!(resolve_range_fits(16, 2, 8, 32));
+        assert!(!resolve_range_fits(4, 1, 8, 32));
+        assert!(!resolve_range_fits(1, 1, 8, 32));
+        assert!(!resolve_range_fits(7, 1, 8, 32));
+        assert!(!resolve_range_fits(24, 2, 8, 32));
+        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
+        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
+    }
+
+    #[test]
+    fn indirect_record_bytes_validates_stride_alignment_and_max() {
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
+        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
+        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
+        // Zero max, too-small stride, unaligned stride, or unsupported kind.
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
+        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
+        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
+        assert_eq!(indirect_record_bytes(&[[99, 0, 0, 0]], 16, 1), None);
+    }
+
+    #[test]
+    fn indirect_buffer_address_checks_alignment_width_and_overflow() {
+        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
+        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
+        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
+        assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
+
+    }
+}
+mod spare_state_pool_tests {
+    use super::*;
+
+    #[test]
+    fn spare_state_pool_enforces_per_state_and_total_byte_budgets() {
+        let mut pool = SpareStates::default();
+        assert!(
+            pool.keep(crate::draw::State::default(), SPARE_STATE_PAYLOAD_BYTES_MOST + 1)
+                .is_err()
+        );
+        assert_eq!(pool.over_budget_drops, 1);
+
+        // Warm heavy state across ~30 containers near KEEP_BYTES (~8 MiB) must fit.
+        let warm_heavy = 32 * crate::host::KEEP_BYTES;
+        assert!(warm_heavy <= SPARE_STATE_PAYLOAD_BYTES_MOST);
+
+        for _ in 0..(SPARE_STATES_PAYLOAD_BYTES_MOST / SPARE_STATE_PAYLOAD_BYTES_MOST) {
+            assert!(
+                pool.keep(crate::draw::State::default(), SPARE_STATE_PAYLOAD_BYTES_MOST)
+                    .is_ok()
+            );
+        }
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+        assert!(pool.keep(crate::draw::State::default(), 1).is_err());
+        assert_eq!(pool.over_budget_drops, 2);
+
+        let state = pool.take().expect("a pooled state");
+        assert_eq!(
+            pool.payload_bytes,
+            SPARE_STATES_PAYLOAD_BYTES_MOST - SPARE_STATE_PAYLOAD_BYTES_MOST
+        );
+        assert!(pool.keep(state, SPARE_STATE_PAYLOAD_BYTES_MOST).is_ok());
+        assert_eq!(pool.payload_bytes, SPARE_STATES_PAYLOAD_BYTES_MOST);
+        assert_eq!(pool.over_budget_drops, 2);
+    }
+
+    #[test]
+    fn spare_state_pool_still_enforces_the_state_count_limit() {
+        let mut pool = SpareStates::default();
+        for _ in 0..IDLE_MOST.0 {
+            assert!(pool.keep(crate::draw::State::default(), 0).is_ok());
+        }
+        assert_eq!(pool.states.len(), IDLE_MOST.0);
+        assert!(pool.keep(crate::draw::State::default(), 0).is_err());
+        assert_eq!(pool.over_budget_drops, 1);
+    }
+
+    #[test]
+    fn spare_state_pool_rejects_oversized_persistent_built_state() {
+        let mut pool = SpareStates::default();
+        let mut state = crate::draw::State::default();
+        // Reserve > 16 MiB across persistent Built words (4 bytes each).
+        state.insert_persistent_words_for_test(1, (SPARE_STATE_PAYLOAD_BYTES_MOST / 4) + 1);
+        let bytes = state.estimated_payload_bytes();
+        assert!(bytes > SPARE_STATE_PAYLOAD_BYTES_MOST);
+        assert!(pool.keep(state, bytes).is_err());
+        assert_eq!(pool.over_budget_drops, 1);
     }
 }

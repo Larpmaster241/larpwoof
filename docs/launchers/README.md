@@ -20,6 +20,8 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
 
+All six play launchers also set `LARP_OPT_RECORD_PRIORITY=1`: the title's list-recording threads run at `THREAD_PRIORITY_HIGHEST`, so the card stops sitting idle waiting for the CPU to send it work (measured 78% -> 91% card busy, 35.6 -> 34.0 ms a frame on an RTX 4070 with a Ryzen 5 7600). Remove that line, or set it to `0`, to compare against the title's own thread priorities.
+
 ## Optional: External MFG Unlocker (RTX 20/30)
 
 RTX 40 (Ada) and RTX 50 (Blackwell) GPUs use `larp`'s built-in MFG unlocker (`LARP_MFG_UNLOCKER=1` or `F10` -> **MFG Unlocker**) without any external DLL.

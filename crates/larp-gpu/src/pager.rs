@@ -88,8 +88,9 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -204,8 +205,9 @@ fn budget_from(from: u8) -> &'static str {
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
+/// the place of the title's, with the large category budgets lowered in
+/// its ratio and the small ones kept ([`category_budget`]). Where the
+/// launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
 /// process's card budget is asked for instead ([`auto_stream_budget`]).
 ///
@@ -256,8 +258,10 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+            c[1] = category_budget(c[0], asked, own);
+            if c[1] != c[0] {
+                at.write_volatile(c[1]);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -272,6 +276,25 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The largest of the title's category budgets [`lower_budget`] leaves at
+/// the title's size.
+const SMALL_CATEGORY: u64 = 16 << 20;
+
+/// One of the title's category budgets (`category`) once the pool's goes
+/// from `own` to `asked` ([`lower_budget`]). A small category (at most
+/// [`SMALL_CATEGORY`]) keeps the title's budget, capped at the new pool
+/// budget: lowering those with the pool (1 to 16 MB at the title's, halved
+/// at a 2000 MB pool) left the map screen on its loading screen for good.
+/// A larger one is lowered by the pool's ratio, a multiple of 64 KiB, so
+/// that the largest does not take most of a lowered pool.
+fn category_budget(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= SMALL_CATEGORY {
+        category.min(asked)
+    } else {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -482,6 +505,10 @@ struct State {
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
+    /// `LARP_ARENA_KEEP`: the pages given back but left committed, a bit
+    /// each, and how many.
+    kept_bits: Vec<u64>,
+    kept: u32,
 }
 
 /// Settles resting blocks in place, keeping the vector's allocation for later waits.
@@ -505,6 +532,34 @@ fn settle_resting(
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// `LARP_ARENA_KEEP=<MB>`: up to that many MB of the arena's pages given back
+/// stay committed, in place of a decommit (`VirtualFree`) at each block or
+/// small page given back and a fresh zero-filled commit at the next hand-out
+/// there. A hand-out still commits its pages, which only sets the kept ones
+/// read-write, so the title finds them as before but for their bytes: the
+/// last owner's, as on the console. Unset or `0` decommits as before.
+fn keep_mb(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(1 << 20)
+}
+
+fn keep_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let mb = keep_mb(std::env::var("LARP_ARENA_KEEP").ok().as_deref());
+        if mb > 0 {
+            tracing::info!(
+                mb,
+                "streamed memory: up to {mb} MB of the arena given back stays committed, without a decommit and a fresh \
+                 commit (LARP_ARENA_KEEP)"
+            );
+        }
+        ((mb << 20) / PAGE as u64) as u32
+    })
+}
+
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -520,6 +575,8 @@ impl State {
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
             counted: 0,
+            kept_bits: vec![0; (pages as usize).div_ceil(64)],
+            kept: 0,
         }
     }
 
@@ -558,8 +615,47 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            self.let_go(page, committed);
             self.buddy.give(page, order);
+        }
+    }
+
+    /// The `pages` committed pages from `page`, of a block or small page
+    /// going back to the free ones: left committed while `LARP_ARENA_KEEP`
+    /// has room, else decommitted ([`State::decommit`]).
+    fn let_go(&mut self, page: u32, pages: u32) {
+        let keep = keep_pages();
+        if keep > 0 && self.kept.saturating_add(pages) <= keep {
+            for p in page..page.saturating_add(pages) {
+                let (w, b) = ((p / 64) as usize, p % 64);
+                if let Some(word) = self.kept_bits.get_mut(w)
+                    && *word & 1 << b == 0
+                {
+                    *word |= 1 << b;
+                    self.kept += 1;
+                }
+            }
+            add(KEPT_GIVEN, pages as u64);
+            return;
+        }
+        self.decommit(page, pages);
+    }
+
+    /// Pages from `page` handed out again: those kept committed are no more
+    /// counted as kept (their bytes stay as they were).
+    fn unkeep(&mut self, page: u32, pages: u32) {
+        if self.kept == 0 {
+            return;
+        }
+        for p in page..page.saturating_add(pages) {
+            let (w, b) = ((p / 64) as usize, p % 64);
+            if let Some(word) = self.kept_bits.get_mut(w)
+                && *word & 1 << b != 0
+            {
+                *word &= !(1 << b);
+                self.kept -= 1;
+                add(KEPT_TAKEN, 1);
+            }
         }
     }
 
@@ -579,7 +675,7 @@ impl State {
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
@@ -597,7 +693,10 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        // Pages kept committed (`keep_pages`) were counted already.
+        let kept_before = self.kept;
+        self.unkeep(page, pages);
+        COMMITTED.fetch_add(len as u64 - u64::from(kept_before - self.kept) * PAGE as u64, Relaxed);
         true
     }
 
@@ -810,6 +909,97 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// Monotonic generation bumped by [`free_map`] after releasing the title's
+/// pager lock, waking any thread parked in [`backoff_refusal`].
+static FREE_GEN: AtomicU64 = AtomicU64::new(0);
+/// Count of threads currently parked inside [`backoff_refusal`], so
+/// [`notify_freed`] avoids taking [`FREE_WAIT`]'s mutex in the common case.
+static FREE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static FREE_WAIT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Consecutive refusals on one thread without an intervening [`free_map`]
+/// before parking; short bursts (e.g. probing candidate LOD/mip sizes) return
+/// immediately with zero wait.
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+/// Upper bound on a single refusal park if no [`free_map`] arrives sooner.
+const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+fn notify_freed() {
+    let next = FREE_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    if FREE_WAITERS.load(Ordering::SeqCst) != 0 {
+        let mut guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        FREE_WAIT.1.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::Cell<RefusalSpin> = const {
+        std::cell::Cell::new(RefusalSpin { epoch: 0, streak: 0 })
+    };
+}
+
+fn reset_refusal_spin() {
+    let epoch = FREE_GEN.load(Ordering::Acquire);
+    REFUSAL_SPIN.set(RefusalSpin { epoch, streak: 0 });
+}
+
+struct WaiterGuard;
+
+impl WaiterGuard {
+    fn enter() -> Self {
+        FREE_WAITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        FREE_WAITERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget is full (`g_xmem_pager_lock` contention + core burn). Must
+/// be called AFTER dropping [`Locked`] and [`state()`]. Wakes immediately if
+/// [`free_map`] releases any memory.
+fn backoff_refusal_with(backoff: Duration) {
+    if backoff.is_zero() {
+        return;
+    }
+    let epoch = FREE_GEN.load(Ordering::Acquire);
+    let mut spin = REFUSAL_SPIN.take();
+    if spin.epoch != epoch {
+        spin.epoch = epoch;
+        spin.streak = 1;
+        REFUSAL_SPIN.set(spin);
+        return;
+    }
+    spin.streak = spin.streak.saturating_add(1);
+    REFUSAL_SPIN.set(spin);
+    if spin.streak <= REFUSAL_SPIN_THRESHOLD {
+        return;
+    }
+    let _waiter = WaiterGuard::enter();
+    let guard = FREE_WAIT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if FREE_GEN.load(Ordering::SeqCst) == epoch {
+        let _ = FREE_WAIT
+            .1
+            .wait_timeout_while(guard, backoff, |_| FREE_GEN.load(Ordering::Acquire) == epoch)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn backoff_refusal() {
+    backoff_refusal_with(REFUSAL_BACKOFF);
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -841,6 +1031,8 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     if t.used().wrapping_add(total) > t.budget() {
         t.starve();
         refuse(REFUSED_BUDGET, total);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     let mut g = state();
@@ -877,6 +1069,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             }
         }
         add(REFUSED_MAPS, 1);
+        drop(g);
+        drop(t);
+        backoff_refusal();
         return false;
     }
     for i in 0..count {
@@ -893,6 +1088,9 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    drop(g);
+    drop(t);
+    reset_refusal_spin();
     true
 }
 
@@ -954,6 +1152,11 @@ pub unsafe fn free_map(map: *mut u8) {
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
+    }
+    drop(g);
+    drop(t);
+    if virtuals + physicals > 0 || kept != 0 {
+        notify_freed();
     }
 }
 
@@ -1046,7 +1249,11 @@ const IN_FLIGHT_NS: usize = 26;
 /// (a refused map's estimate; a refused chunk's blocks or slots).
 const REFUSED_BUDGET_BYTES: usize = 27;
 const REFUSED_ROOM_BYTES: usize = 28;
-const COUNTS: usize = 29;
+/// Pages given back but left committed (`LARP_ARENA_KEEP`), and kept pages
+/// handed out again.
+const KEPT_GIVEN: usize = 29;
+const KEPT_TAKEN: usize = 30;
+const COUNTS: usize = 31;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
@@ -1165,6 +1372,39 @@ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// refused and nothing held skips the lock.
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
 
+/// Refusals for the title's budget in one line's period (at least
+/// [`REFUSALS_EVERY`]) from which a budget asked for at launch is said to
+/// keep the pool full; start-up blips are a few.
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether the refusals `r` of one line show the budget asked for at launch
+/// ([`BUDGET_ASKED`]) keeping the pool full. Not from the use: a period of
+/// millions had more than a MB free. A budget the user did not set never is.
+fn starved_by_asked_budget(r: Refused, from: u8) -> bool {
+    from == BUDGET_ASKED && r.budget >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, of the refusals `r` said `since` the last under
+/// a `budget` (bytes) asked for at launch ([`starved_by_asked_budget`]).
+/// (Upstream larpcity/larp `1bbec0a4`, #4320 / #4414, by hand.)
+fn starved_line(r: Refused, since: Option<std::time::Duration>, budget: u64) -> String {
+    let since = since.map_or_else(
+        || "since the start".to_owned(),
+        |d| format!("in the last {} s", d.as_secs()),
+    );
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {} streamed loads were \
+         refused for it {since}; the title asks for them again, so streamed models and textures stay \
+         lower-detail or missing. If the card has the memory, raise the Streaming budget (stream_budget \
+         in the settings menu, or --stream-budget) or leave it at default",
+        budget >> 20,
+        r.budget,
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 /// The title's streamed pool's use and budget, in bytes.
 fn title_use() -> (u64, u64) {
     let t = title();
@@ -1203,13 +1443,20 @@ pub(crate) fn line(frames: f64) {
     };
     if let Some((r, since)) = said {
         let (used, budget) = title_use();
-        let from = budget_from(BUDGET_FROM.load(Relaxed));
-        tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        let from = BUDGET_FROM.load(Relaxed);
+        let words = budget_from(from);
+        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!("{}", starved_line(r, since, budget));
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (counted, resting, kept) = state()
+        .as_ref()
+        .map_or((0, 0, 0), |s| (s.counted, s.resting.len(), s.kept));
+    let kept_mb = f64::from(kept) * PAGE as f64 / (1 << 20) as f64;
     let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
@@ -1220,7 +1467,8 @@ pub(crate) fn line(frames: f64) {
          pages); refused {:.2} for the budget, {:.2} maps undone, {:.2} for room in the arena; blocks given back \
          under a read {:.2} (resting now {}); now in use {:.1} MB by its count, {:.1} MB by the title's \
          (g_mem_stream_pool_used, budget {:.1} MB), arena committed {:.1} MB ({:.1} commits and {:.1} decommits a \
-         frame, {:.3} ms in them); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
+         frame, {:.3} ms in them; {:.2} pages a frame given back kept committed, {:.2} kept pages handed out again, \
+         {:.1} MB kept of {} MB asked); {:.1} asks whether a storage read writes a block, {:.3} ms in them; \
          textures placed in it now {} of \
          {:.1} MB, {:.1} MB of that on pages that hold nothing else; loaded textures' pages given up to the system \
          since the start {:.1} MB; broken invariants since the start {}",
@@ -1248,6 +1496,10 @@ pub(crate) fn line(frames: f64) {
         c[COMMITS],
         c[DECOMMITS],
         c[SYSTEM_NS] / 1e6,
+        c[KEPT_GIVEN],
+        c[KEPT_TAKEN],
+        kept_mb,
+        keep_mb(std::env::var("LARP_ARENA_KEEP").ok().as_deref()),
         c[IN_FLIGHT_ASKS],
         c[IN_FLIGHT_NS] / 1e6,
         textures,
@@ -1262,6 +1514,42 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn arena_keep_reads_a_megabyte_count() {
+        assert_eq!(keep_mb(None), 0);
+        assert_eq!(keep_mb(Some("")), 0);
+        assert_eq!(keep_mb(Some("256")), 256);
+        assert_eq!(keep_mb(Some(" 256 ")), 256);
+        assert_eq!(keep_mb(Some("-1")), 0);
+        assert_eq!(keep_mb(Some("abc")), 0);
+        assert_eq!(keep_mb(Some("99999999")), 1 << 20, "clamped to 1 TiB");
+    }
+
+    #[test]
+    fn small_category_budgets_keep_the_titles_and_large_ones_scale() {
+        const MB: u64 = 1 << 20;
+        // The title's ten budgets, and a pool lowered from its 3977 MB to 2000 MB.
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        for c in [16 * MB, 8 * MB, MB, 0] {
+            assert_eq!(
+                category_budget(c, asked, own),
+                c,
+                "a small category keeps the title's"
+            );
+        }
+        for c in [1029 * MB, 100 * MB, 96 * MB, 80 * MB] {
+            let got = category_budget(c, asked, own);
+            let exact = c * (asked / MB) / (own / MB);
+            assert!(
+                got <= exact && exact - got < 64 * 1024,
+                "{c}: {got} is not {exact} to 64 KiB"
+            );
+            assert_eq!(got & 0xFFFF, 0, "a multiple of 64 KiB");
+        }
+        // A small category never passes the pool's budget.
+        assert_eq!(category_budget(16 * MB, 8 * MB, own), 8 * MB);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
@@ -1394,6 +1682,32 @@ mod tests {
     }
 
     #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        // The reporter's period (#4320): 28,034,417 refusals under 2600 MB
+        // asked for at launch.
+        let storm = refused(28_034_417, 4_842_576_000_000, 0, 0);
+        assert!(starved_by_asked_budget(storm, BUDGET_ASKED));
+        // The user set nothing: the title's own budget, or the automatic one.
+        assert!(!starved_by_asked_budget(storm, BUDGET_AUTO));
+        assert!(!starved_by_asked_budget(storm, BUDGET_TITLES));
+        // A start-up blip, and the boundary.
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            let r = refused(n, n << 16, 0, 0);
+            assert_eq!(starved_by_asked_budget(r, BUDGET_ASKED), warns, "{n}");
+        }
+        // Refusals for room in the arena are not the budget's.
+        let room = refused(0, 0, 1_000_000, 0);
+        assert!(!starved_by_asked_budget(room, BUDGET_ASKED));
+
+        let line = starved_line(storm, Some(Duration::from_secs(60)), 2600 << 20);
+        assert!(line.contains("2600 MB"), "{line}");
+        assert!(line.contains("28034417 streamed loads"), "{line}");
+        assert!(line.contains("in the last 60 s"), "{line}");
+        assert!(line.contains("stream_budget"), "{line}");
+        assert!(line.contains("--stream-budget"), "{line}");
+    }
+
+    #[test]
     fn the_lock_is_taken_only_with_refusals_new_or_held() {
         assert!(!must_note(Refused::default(), false));
         assert!(must_note(Refused::default(), true));
@@ -1421,5 +1735,47 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn refusal_backoff_skips_short_bursts_resets_and_wakes_on_free() {
+        reset_refusal_spin();
+        let t0 = Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(Duration::from_millis(200));
+        }
+        assert!(t0.elapsed() < Duration::from_millis(50), "short bursts must not sleep");
+
+        // A successful allocation restores the fast burst budget.
+        reset_refusal_spin();
+        let t1 = Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(Duration::from_millis(200));
+        }
+        assert!(t1.elapsed() < Duration::from_millis(50), "reset_refusal_spin must restore burst budget");
+
+        // An intervening free_map epoch bump also restores the fast burst budget.
+        notify_freed();
+        let t2 = Instant::now();
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            backoff_refusal_with(Duration::from_millis(200));
+        }
+        assert!(t2.elapsed() < Duration::from_millis(50), "notify_freed must restore burst budget");
+
+        // Park a thread past the spin threshold and wake it promptly via notify_freed().
+        let handle = std::thread::spawn(|| {
+            reset_refusal_spin();
+            for _ in 0..REFUSAL_SPIN_THRESHOLD {
+                backoff_refusal_with(Duration::from_millis(500));
+            }
+            let wait_start = Instant::now();
+            backoff_refusal_with(Duration::from_millis(500));
+            wait_start.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        notify_freed();
+        let waited = handle.join().expect("thread should join");
+        assert!(waited < Duration::from_millis(250), "notify_freed should wake waiter early (waited {waited:?})");
+        assert_eq!(FREE_WAITERS.load(Ordering::SeqCst), 0);
     }
 }

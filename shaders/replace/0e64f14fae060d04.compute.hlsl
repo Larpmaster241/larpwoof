@@ -4020,9 +4020,11 @@ void comp_main()
         uint _15551 = min(asuint(asfloat(_54.Load<uint>((_167 >> 2u) * 4 + 0))), NULL_SLOT);
         bool _15558 = ((_15493 >> 21u) & 1u) != 0u;
         uint _15564 = min(asuint(asfloat(_54.Load<uint>((_181 >> 2u) * 4 + 0))), NULL_SLOT);
-        heap_rwtex2d_float(_15551)[uint2(_302, _303)] = asfloat(_15545 ? 2u : 0u).x;
         uint _15580 = (asuint(asfloat(heap_srv_raw(_15564).Load<uint>(shifted(_15564, (min((_215 + 52u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) & 511u;
-        heap_rwtex2d_float(_15551)[uint2(_302, _303)] = asfloat(asuint(heap_rwtex2d_float(_15551)[uint2(_302, _303)].xxxx.x) | (16u & _320)).x;
+        if (0u == _345)
+        {
+            heap_rwtex2d_float(_15551)[uint2(_302, _303)] = asfloat((_15545 ? 2u : 0u) | (16u & _320)).x;
+        }
         uint _15585 = _15545 ? 0u : 1065353216u;
         uint _15588 = (WaveGetLaneIndex() & 3u) << 1u;
         uint _15592 = WaveGetLaneIndex() & 4294967292u;
@@ -5687,7 +5689,11 @@ void comp_main()
                     }
                     _19399 = _20951;
                 }
-                uint4 _19400 = WaveActiveBallot(_19378);
+                // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
+                // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
+                // then missing from the others' count of lanes before them: at the denoise records below, the second
+                // lane's record lands on the first's and the wave's last reserved record is never written.)
+                uint4 _19400 = _19379;
                 uint _19401 = _19400.x;
                 uint _19403 = WaveReadLaneAt(_19399, firstbitlow(_19401));
                 uint _19412 = _19403 + countbits(_19401 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
@@ -5734,7 +5740,11 @@ void comp_main()
                             }
                             _19465 = _20950;
                         }
-                        uint4 _19466 = WaveActiveBallot(_19446);
+                        // (The ballot taken before the branch above, not a second WaveActiveBallot here: dxc -O3 moves a call
+                        // placed here into both arms of that branch, where each arm's lanes ballot alone. The first lane is
+                        // then missing from the others' count of lanes before them: at the denoise records below, the second
+                        // lane's record lands on the first's and the wave's last reserved record is never written.)
+                        uint4 _19466 = _19447;
                         if (!_19417)
                         {
                             uint _19477 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 448u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);

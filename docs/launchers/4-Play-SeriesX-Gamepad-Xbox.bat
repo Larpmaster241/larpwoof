@@ -44,6 +44,16 @@ set "LARP_PROMPTS=xbox"
 set "LARP_KEYBOARD_DRIVING=0"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
+rem The card sat ~9 ms a frame idle waiting for the CPU to send it work; the title's
+rem recording threads at HIGHEST close most of that gap (78% -> 91% card busy).
+set "LARP_OPT_RECORD_PRIORITY=1"
+rem Given-back arena pages stay committed (256 MB), so streaming does not pay a
+rem decommit and a fresh commit at every block handed out again.
+set "LARP_ARENA_KEEP=256"
+rem The driver maps its whole DXCache of compiled shaders into the process and leaves what it
+rem read in the working set: taking those views out once leaves the memory counted as
+rem available instead of paging the layer's own pages out under commit pressure.
+set "LARP_DRIVER_CACHE_TRIM=1"
 
 echo Starting Larp (Series X, Xbox Gamepad)...
 echo Game:     %LARP_GAME_DIR%

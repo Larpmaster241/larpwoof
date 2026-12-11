@@ -218,6 +218,10 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Deferred title-memory byte ranges `[from, to)` announced via [`written`]
+    /// since the last submission; sorted, coalesced (bridging small non-`cards_own`
+    /// gaps), and copied into contiguous staging pieces at submission time.
+    dirty: Vec<(usize, usize)>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -238,6 +242,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    dirty: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -358,6 +363,90 @@ fn can_coalesce_span(
     }
 }
 
+/// The most bytes between two copies that are filled to make them one
+/// ([`gap_fillable`]).
+const GAP_MOST: usize = 4096;
+
+/// Whether `[from, to)` meets none of `own` (sorted and apart).
+#[inline]
+fn disjoint(from: usize, to: usize, own: &[(usize, usize)]) -> bool {
+    let i = own.partition_point(|&(_, b)| b <= from);
+    own.get(i).is_none_or(|&(a, _)| a >= to)
+}
+
+/// The pad a copy of `len` bytes ending at title address `to` may add: the
+/// cut's bytes past `len` ([`Staging::piece`]), taken from title memory too,
+/// when they lie within the fed heap `[.., end)` and outside the ranges the
+/// card alone writes `own`. Queued with the copy, they make its upload piece
+/// and its destination both end on the piece's bound, so a copy that begins
+/// there coalesces with it.
+fn pad_fillable(len: u64, to: usize, end: usize, own: &[(usize, usize)]) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let pad = (Staging::piece(len) - len) as usize;
+    if pad == 0 {
+        return None;
+    }
+    let pad_end = to.checked_add(pad)?;
+    (pad_end <= end && disjoint(to, pad_end, own)).then_some(pad)
+}
+
+/// The gap `[last, at)` before a copy of `piece_len` bytes at title address
+/// `at` of the fed heap `[start, end)`: filled when it is at most
+/// [`GAP_MOST`] bytes, inside the heap, outside the ranges the card alone
+/// writes `own`, and only where filling it makes one copy of both neighbours:
+/// the copy before it from a staging arena `last_arena`, and the copy after it
+/// not a buffer of its own ([`Staging::from_arena`]). Its length must also be
+/// the whole of its cut ([`Staging::piece`]): a shorter cut's pad would lie
+/// over the next copy's destination, and the cut would be wasted.
+fn gap_fillable(
+    last_arena: Option<usize>,
+    last: usize,
+    at: usize,
+    piece_len: u64,
+    start: usize,
+    end: usize,
+    own: &[(usize, usize)],
+) -> Option<usize> {
+    if at <= last || last_arena.is_none() || !Staging::from_arena(piece_len) {
+        return None;
+    }
+    let gap = at - last;
+    (Staging::piece(gap as u64) == gap as u64
+        && gap <= GAP_MOST
+        && last >= start
+        && at <= end
+        && disjoint(last, at, own))
+    .then_some(gap)
+}
+
+/// Whether a gap piece of `gap_len` bytes, cut at `gap_offset` of
+/// `gap_arena`, is one copy with the piece cut next at `offset` of `arena`:
+/// from the same arena buffer, the gap's cut ending where the next begins.
+/// The gap's length must be the whole of its cut (on the piece's bound): its
+/// pad would lie over the next piece's destination.
+fn gap_joins(gap_arena: Option<usize>, gap_offset: u64, gap_len: u64, arena: Option<usize>, offset: u64) -> bool {
+    gap_arena.is_some() && gap_arena == arena && gap_offset.checked_add(gap_len) == Some(offset)
+}
+
+/// Whether a gap piece of `gap_len` bytes, cut at `gap_offset` of
+/// `gap_arena`, continues the copy queued last (`last_arena`, `last_offset`,
+/// `last_len`): from the same arena buffer, the gap's cut beginning where that
+/// copy's ends. A gap that does not is no copy with it (a rollover, or a pad
+/// of the last cut left unqueued): filling it would only add a copy.
+fn gap_continues(
+    last_arena: Option<usize>,
+    last_offset: u64,
+    last_len: u64,
+    gap_arena: Option<usize>,
+    gap_offset: u64,
+) -> bool {
+    gap_arena.is_some()
+        && gap_arena == last_arena
+        && last_offset.checked_add(last_len) == Some(gap_offset)
+}
+
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
@@ -379,30 +468,135 @@ impl Feed {
         }
     }
 
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
-    /// memory made for this range's [`Want`] with the lock let go, taken
-    /// first; what of it is not used stays there for the caller to drop
-    /// with the lock let go. `Err`: the range needs upload memory not yet
+    /// Title bytes `[from, to)` of the heap `[start, end)` into upload memory,
+    /// and their copy queued, in this one section of the feed's lock. The
+    /// cut's pad, and the gap before it, are filled where that only coalesces
+    /// copies ([`pad_fillable`], [`gap_fillable`], [`gap_joins`]).
+    /// `made`: upload memory made for this range's [`Want`] with the lock let
+    /// go, taken first; what of it is not used stays there for the caller to
+    /// drop with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, end: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        // The gap before this copy is cut first, so that its upload and its
+        // destination both continue the copy queued before it: kept only if
+        // the announced piece's cut then joins it ([`gap_joins`]) and it
+        // continues that copy ([`gap_continues`]).
+        let mut gap: Option<(usize, Piece)> = None;
+        if let Some(last) = self.queued.last() {
+            let last_end = start + last.at as usize + last.len as usize;
+            if let Some(gap_len) = gap_fillable(last.arena, last_end, from, len, start, end, &self.cards_own) {
+                gap = Some((last_end, self.staging.cut_from(gap_len as u64, made)?));
+            }
+        }
+        let piece = match self.staging.cut_from(len, made) {
+            Ok(piece) => piece,
+            Err(want) => {
+                // The gap's cut was not queued: given back (it is cut again
+                // when the announced range is retried).
+                if let Some((_, gap)) = gap {
+                    self.staging.taken(gap.arena, 0);
+                }
+                return Err(want);
+            }
+        };
+        let Piece { buffer, offset, data, arena } = piece;
+        if let Some((last_end, gap)) = gap {
+            let continues = self
+                .queued
+                .last()
+                .is_some_and(|last| gap_continues(last.arena, last.offset, last.len, gap.arena, gap.offset));
+            if continues && gap_joins(gap.arena, gap.offset, (from - last_end) as u64, arena, offset) {
+                self.queue_piece(start, last_end, from, None, gap.buffer, gap.offset, gap.data, gap.arena);
+            } else {
+                // Not one copy with both neighbours: the cut is given back,
+                // nothing of it queued.
+                self.staging.taken(gap.arena, 0);
+            }
+        }
+        // The cut's pad, filled with the title's bytes there when it may be
+        // (it makes the copy after it coalesce).
+        let pad = if arena.is_some() { pad_fillable(len, to, end, &self.cards_own) } else { None };
+        self.queue_piece(start, from, to, pad, buffer, offset, data, arena);
+        Ok(())
+    }
+
+    /// Title bytes `[from, to)` taken into `data` (a cut at `offset` of
+    /// `arena`, whose copy goes to heap offset `from - start`), and their copy
+    /// queued; `pad` bytes after `to` too, from the cut's pad, when given.
+    fn queue_piece(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        pad: Option<usize>,
+        buffer: ID3D12Resource,
+        offset: u64,
+        data: *mut u8,
+        arena: Option<usize>,
+    ) {
+        let len = to - from;
+        let queued = (len + pad.unwrap_or(0)) as u64;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
-            let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
-            // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            let beside = &mut model[from - start..from - start + queued as usize];
+            take(from, beside.as_mut_ptr(), len);
+            if let Some(pad) = pad {
+                take(to, unsafe { beside.as_mut_ptr().add(len) }, pad);
+            }
+            // SAFETY: `data` is mapped upload memory of the cut's bytes,
+            // `queued` at most (`pad` is the cut's pad), apart from the model.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, queued as usize) };
+            self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+            return;
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        take(from, data, len);
+        if let Some(pad) = pad {
+            // SAFETY: the cut holds `Staging::piece(len)` bytes, and `pad` is
+            // what lies of it past `len`.
+            take(to, unsafe { data.add(len) }, pad);
+        }
+        self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+    }
+
+    /// The queued copies, cut to what the card does not write now
+    /// (`cards_own` at this moment: a flip since they were queued may have
+    /// made ranges of theirs the card's), in order, draining them. Each
+    /// copy's staging cuts are taken by submission `number`: the first part
+    /// of a cut copy carries them ([`take_queued_pieces`]), a copy dropped
+    /// whole takes its own here.
+    fn trim_queued(&mut self, number: u64) -> Vec<Queued> {
+        let queued = std::mem::take(&mut self.queued);
+        let start = self.heap.as_ref().map_or(0, |heap| heap.start);
+        let mut kept = Vec::with_capacity(queued.len());
+        for q in queued {
+            let from = start + q.at as usize;
+            let to = from + q.len as usize;
+            // The common case: nothing the card writes lies over it.
+            if disjoint(from, to, &self.cards_own) {
+                kept.push(q);
+                continue;
+            }
+            let mut pieces = q.pieces;
+            for (a, b) in copy_parts(q.at, q.len, start, &self.cards_own) {
+                kept.push(Queued {
+                    buffer: q.buffer.clone(),
+                    offset: q.offset + (a as u64 - q.at),
+                    arena: q.arena,
+                    at: a as u64,
+                    len: (b - a) as u64,
+                    pieces: std::mem::take(&mut pieces),
+                });
+            }
+            // Wholly in the card's own ranges: nothing of its is sent, its
+            // cuts taken all the same.
+            for _ in 0..pieces {
+                self.staging.taken(q.arena, number);
+            }
+        }
+        kept
     }
 }
 
@@ -436,7 +630,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Err(want) = feed.queue(start, end, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -617,6 +811,18 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
+/// The parts of a queued copy at heap offset `at` of `len` bytes outside the
+/// card's own ranges `own` (title addresses, `start` the heap's), as heap
+/// offsets in order ([`outside`]): what of it is still sent.
+fn copy_parts(at: u64, len: u64, start: usize, own: &[(usize, usize)]) -> OutsidePieces {
+    let from = start + at as usize;
+    let mut parts = OutsidePieces::new();
+    for (a, b) in outside(from, from + len as usize, own) {
+        parts.push((a - start, b - start));
+    }
+    parts
+}
+
 /// These bytes of title memory, `[address, address + len)`, are final now
 /// (`event`: what the title's announcement was). Cut to the heap's range:
 /// their copy into the card buffer is queued, with the bytes as they are
@@ -631,6 +837,93 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+/// Maximum destination gap (bytes) bridged when coalescing deferred fed-heap
+/// writes at submission time.
+const COALESCE_GAP: usize = 4096;
+
+/// Cap a single coalesced staging block at 2 MiB (`<= staging::ARENA_PIECE_MOST`)
+/// so cuts always fit inside reused 16 MiB staging arenas with minimal tail slack
+/// and zero per-frame standalone `CreateCommittedResource` upload buffers.
+const MAX_COALESCE_BLOCK: usize = 2 << 20;
+const _: () = assert!(MAX_COALESCE_BLOCK as u64 <= crate::staging::ARENA_PIECE_MOST);
+
+/// Sorts, subtracts `cards_own`, and coalesces deferred `[from, to)`
+/// title-memory ranges into disjoint ascending blocks (each `<= max_block`),
+/// bridging gaps up to `max_gap` bytes only when the gap does not intersect
+/// any GPU-owned range in `cards_own` (sorted and disjoint).
+fn coalesce_dirty_into(
+    dirty: &mut Vec<(usize, usize)>,
+    cards_own: &[(usize, usize)],
+    max_gap: usize,
+    max_block: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    dirty.retain(|&(a, b)| a < b);
+    if dirty.is_empty() {
+        return;
+    }
+    dirty.sort_unstable();
+    // 1. Merge overlapping and touching raw dirty spans in-place so subtracting
+    //    `cards_own` visits each byte once and emits strictly ascending pieces.
+    let mut merged = 0usize;
+    for i in 1..dirty.len() {
+        let (a, b) = dirty[i];
+        if a <= dirty[merged].1 {
+            dirty[merged].1 = dirty[merged].1.max(b);
+        } else {
+            merged += 1;
+            dirty[merged] = (a, b);
+        }
+    }
+    let merged_spans = &dirty[..=merged];
+
+    // 2. Re-filter every span against the latest `cards_own` (closing any
+    //    ownership change between `written` and submission flush), then bridge
+    //    safe gaps <= `max_gap` while capping each block at `max_block`.
+    let max_block = max_block.max(1);
+    let mut push_chunked = |mut a: usize, b: usize| {
+        while a < b {
+            let next = a.saturating_add(max_block).min(b);
+            out.push((a, next));
+            a = next;
+        }
+    };
+    let mut cur: Option<(usize, usize)> = None;
+    for &(sa, sb) in merged_spans {
+        for (a, b) in outside(sa, sb, cards_own) {
+            match cur {
+                None => cur = Some((a, b)),
+                Some((cur_a, cur_b)) => {
+                    let gap = a.saturating_sub(cur_b);
+                    let crosses_card = cards_own.iter().any(|&(ca, cb)| ca < a && cb > cur_b);
+                    if gap <= max_gap && !crosses_card && b - cur_a <= max_block {
+                        cur = Some((cur_a, b));
+                    } else {
+                        push_chunked(cur_a, cur_b);
+                        cur = Some((a, b));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((cur_a, cur_b)) = cur {
+        push_chunked(cur_a, cur_b);
+    }
+}
+
+#[cfg(test)]
+fn coalesce_dirty(
+    mut dirty: Vec<(usize, usize)>,
+    cards_own: &[(usize, usize)],
+    max_gap: usize,
+    max_block: usize,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    coalesce_dirty_into(&mut dirty, cards_own, max_gap, max_block, &mut out);
+    out
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -641,69 +934,118 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
-    // Where the bytes not yet queued begin, and upload memory made for the
-    // range there.
-    let mut at = address;
-    let mut made: Option<Made> = None;
-    // Whether this announcement is counted among those refused in part.
-    let mut refused = false;
-    loop {
+    // Fast deferred path: record non-`cards_own` dirty ranges under `FEED`
+    // without allocating staging or copying per announcement. Ranges are
+    // sorted, re-filtered against the latest `cards_own`, coalesced into
+    // contiguous blocks, and copied outside `FEED` at submission time
+    // (`take_for_send`), collapsing ~3,855 CopyBufferRegion calls/frame into
+    // ~112 contiguous transfers.
+    {
         let mut feed = feed();
         let held = std::time::Instant::now();
-        let Some(heap) = &feed.heap else {
+        #[cfg(feature = "diagnostics")]
+        let has_model = feed.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let has_model = false;
+        if !has_model {
+            let Some(heap) = &feed.heap else {
+                drop(feed);
+                count(DROPPED, 1);
+                count(DROPPED + 1, len as u64);
+                return;
+            };
+            let (from, to) = (address.max(heap.start), end.min(heap.end));
+            if from < to {
+                let pieces = outside(from, to, &feed.cards_own);
+                let mut kept = 0usize;
+                for (a, b) in pieces {
+                    feed.dirty.push((a, b));
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                }
+                if kept > 0 {
+                    QUEUED.store(true, Ordering::Release);
+                }
+                let passed = to - from;
+                if kept < passed {
+                    count(REFUSED, 1);
+                    count(REFUSED + 1, (passed - kept) as u64);
+                }
+            }
             drop(feed);
-            drop(made);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
+            count(HELD_US, held.elapsed().as_micros() as u64);
             return;
-        };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
-        // The range that wants upload memory, and where it begins.
-        let mut wanted: Option<(Want, usize)> = None;
-        if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+        }
+    }
+    // Diagnostics model-check path: copy immediately into `feed.model` and
+    // staging so `follow.stated` observes every write as announced.
+    #[cfg(feature = "diagnostics")]
+    {
+        // Where the bytes not yet queued begin, and upload memory made for the
+        // range there.
+        let mut at = address;
+        let mut made: Option<Made> = None;
+        // Whether this announcement is counted among those refused in part.
+        let mut refused = false;
+        loop {
+            let mut feed = feed();
+            let held = std::time::Instant::now();
+            let Some(heap) = &feed.heap else {
+                drop(feed);
+                drop(made);
+                count(DROPPED, 1);
+                count(DROPPED + 1, len as u64);
+                return;
+            };
+            let heap_end = heap.end;
+            let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap_end));
+            // The range that wants upload memory, and where it begins.
+            let mut wanted: Option<(Want, usize)> = None;
+            if from < to {
+                let pieces = outside(from, to, &feed.cards_own);
+                let mut kept = 0;
+                for (a, b) in pieces {
+                    match feed.queue(start, heap_end, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
                         }
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                }
+                // The card's own bytes passed over in this section.
+                let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
+                if kept < passed {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
                     }
+                    count(REFUSED + 1, (passed - kept) as u64);
                 }
             }
-            // The card's own bytes passed over in this section.
-            let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
-            if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+            drop(feed);
+            count(HELD_US, held.elapsed().as_micros() as u64);
+            // Made for a range that came out otherwise: dropped unlocked.
+            drop(made.take());
+            let Some((want, a)) = wanted else { return };
+            match want.make() {
+                Some(m) => made = Some(m),
+                None => {
+                    no_upload_memory();
+                    return;
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
             }
+            at = a;
         }
-        drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
-        // Made for a range that came out otherwise: dropped unlocked.
-        drop(made.take());
-        let Some((want, a)) = wanted else { return };
-        match want.make() {
-            Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
-            }
-        }
-        at = a;
     }
 }
 
@@ -1767,20 +2109,119 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// Drains queued and deferred fed-heap copies for submission `number` so
+/// `Host::submit` can batch them with disjoint `small_send` copies in one
+/// `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    thread_local! {
+        static DIRTY_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static BLOCKS_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut dirty = DIRTY_SCRATCH.with(|s| {
+        let mut v = std::mem::take(&mut *s.borrow_mut());
+        v.clear();
+        v
+    });
+    let mut own_inline = [(0usize, 0usize); 8];
+    let mut own_inline_len = 0usize;
+    let mut own_spilled: Vec<(usize, usize)> = Vec::new();
+    let (mut queued, heap_start, buffer) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        if feed.queued.is_empty() && feed.dirty.is_empty() {
+            drop(feed);
+            DIRTY_SCRATCH.with(|s| *s.borrow_mut() = dirty);
             return None;
         }
-        let queued = std::mem::take(&mut feed.queued);
+        // Against the card's own ranges as they are now: a flip since these
+        // copies were queued may have given the card ranges they cross.
+        let queued = feed.trim_queued(number);
+        std::mem::swap(&mut feed.dirty, &mut dirty);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let Some(heap) = feed.heap.as_ref() else {
+            drop(feed);
+            DIRTY_SCRATCH.with(|s| *s.borrow_mut() = dirty);
+            return None;
+        };
+        if !dirty.is_empty() {
+            if feed.cards_own.len() <= own_inline.len() {
+                own_inline_len = feed.cards_own.len();
+                own_inline[..own_inline_len].copy_from_slice(&feed.cards_own);
+            } else {
+                own_spilled = feed.cards_own.clone();
+            }
+        }
+        (queued, heap.start, heap.shadow.buffer.clone())
     };
+    if !dirty.is_empty() {
+        let cards_own: &[(usize, usize)] = if own_spilled.is_empty() { &own_inline[..own_inline_len] } else { &own_spilled };
+        let mut blocks = BLOCKS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        coalesce_dirty_into(&mut dirty, cards_own, COALESCE_GAP, MAX_COALESCE_BLOCK, &mut blocks);
+        // Cut staging pieces under `FEED` (releasing lock if an arena must be
+        // allocated), mark each piece taken by `number`, then copy title bytes
+        // into the exclusively-owned staging slices OUTSIDE `FEED`.
+        let mut cuts: Vec<(usize, usize, Piece)> = Vec::with_capacity(blocks.len());
+        let mut made: Option<Made> = None;
+        let mut idx = 0usize;
+        while idx < blocks.len() {
+            let mut wanted: Option<Want> = None;
+            {
+                let mut feed = feed();
+                while idx < blocks.len() {
+                    let (a, b) = blocks[idx];
+                    let len = (b - a) as u64;
+                    match feed.staging.cut_from(len, &mut made) {
+                        Ok(piece) => {
+                            feed.staging.taken(piece.arena, number);
+                            cuts.push((a, b, piece));
+                            idx += 1;
+                        }
+                        Err(want) => {
+                            wanted = Some(want);
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(made.take());
+            if let Some(want) = wanted {
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        break;
+                    }
+                }
+            }
+        }
+        drop(made);
+        if blocks.capacity() > 4096 {
+            blocks.clear();
+            blocks.shrink_to(1024);
+        }
+        BLOCKS_SCRATCH.with(|s| *s.borrow_mut() = blocks);
+        queued.reserve(cuts.len());
+        for (a, b, piece) in cuts {
+            let len = b - a;
+            take(a, piece.data, len);
+            queued.push(Queued {
+                buffer: piece.buffer,
+                offset: piece.offset,
+                arena: piece.arena,
+                at: (a - heap_start) as u64,
+                len: len as u64,
+                pieces: 1,
+            });
+        }
+    }
+    if dirty.capacity() > 16_384 {
+        dirty.clear();
+        dirty.shrink_to(4_096);
+    }
+    DIRTY_SCRATCH.with(|s| *s.borrow_mut() = dirty);
+    if queued.is_empty() {
+        return None;
+    }
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1792,20 +2233,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-        let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+    let Some((queued, buffer)) = take_for_send(number) else {
+        return;
     };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -1832,6 +2262,103 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesce_dirty_merges_overlaps_and_safe_gaps_without_crossing_cards_own() {
+        // Unsorted with duplicates, overlaps, touching spans, small gap (<=4096),
+        // large gap (>4096), and a small gap blocked by `cards_own`.
+        let dirty = vec![
+            (0x2000, 0x2100),
+            (0x1000, 0x1080),
+            (0x1040, 0x1100), // overlaps [0x1000, 0x1080)
+            (0x1100, 0x1200), // touches
+            (0x1400, 0x1500), // gap 0x200 <= 0x1000, safe -> bridges
+            (0x2200, 0x2300), // gap 0x100 from 0x2100, but blocked by cards_own [0x2140, 0x2180)
+            (0x6000, 0x6100), // gap > 0x1000 -> new block
+        ];
+        let cards_own = [(0x2140, 0x2180)];
+        let merged = coalesce_dirty(dirty, &cards_own, 0x1000, 0x10_0000);
+        assert_eq!(
+            merged,
+            vec![
+                (0x1000, 0x2100), // 0x1000..0x1500 + gap 0xB00 (<=0x1000) to 0x2000..0x2100
+                (0x2200, 0x2300), // separated by cards_own
+                (0x6000, 0x6100), // gap > 0x1000
+            ]
+        );
+        // Zero-gap mode merges only overlaps & touching spans.
+        let zero_gap = coalesce_dirty(
+            vec![(0x1000, 0x1080), (0x1040, 0x1100), (0x1100, 0x1200), (0x1210, 0x1300)],
+            &[],
+            0,
+            0x10_0000,
+        );
+        assert_eq!(zero_gap, vec![(0x1000, 0x1200), (0x1210, 0x1300)]);
+        // Respects max_block cap (both coalescing and splitting oversized inputs).
+        let capped = coalesce_dirty(vec![(0, 100), (100, 200), (200, 300)], &[], 4096, 150);
+        assert_eq!(capped, vec![(0, 150), (150, 300)]);
+        let split_big = coalesce_dirty(vec![(0, 350), (300, 500)], &[], 4096, 150);
+        assert_eq!(split_big, vec![(0, 150), (150, 300), (300, 450), (450, 500)]);
+    }
+
+    #[test]
+    fn coalesce_dirty_excludes_ranges_claimed_by_cards_own_before_flush() {
+        // Simulates dirty ranges recorded when `cards_own` was empty, followed by
+        // a frame flip that transfers ownership of several subranges to the GPU
+        // before `take_for_send` flushes them:
+        // - [0x1000, 0x1400): fully covered by new cards_own -> dropped
+        // - [0x2000, 0x2400): left edge clipped by [0x1F00, 0x2100) -> [0x2100, 0x2400)
+        // - [0x3000, 0x3400): right edge clipped by [0x3300, 0x3500) -> [0x3000, 0x3300)
+        // - [0x4000, 0x4800): split in the middle by [0x4200, 0x4400) (size 0x200 <= max_gap),
+        //   must split into two blocks and NOT bridge across the GPU-owned hole
+        // - [0x5000, 0x5200) + [0x5180, 0x5600): overlapping raw dirty ranges around a
+        //   newly GPU-owned [0x5100, 0x5300) -> merged then cleanly carved out
+        let dirty = vec![
+            (0x1000, 0x1400),
+            (0x2000, 0x2400),
+            (0x3000, 0x3400),
+            (0x4000, 0x4800),
+            (0x5000, 0x5200),
+            (0x5180, 0x5600),
+        ];
+        let cards_own_at_flush = [
+            (0x0E00, 0x1600),
+            (0x1F00, 0x2100),
+            (0x3300, 0x3500),
+            (0x4200, 0x4400),
+            (0x5100, 0x5300),
+        ];
+        // With max_gap = 0, verify every individually carved range directly:
+        let exact = coalesce_dirty(dirty.clone(), &cards_own_at_flush, 0, 0x10_0000);
+        assert_eq!(
+            exact,
+            vec![
+                (0x2100, 0x2400),
+                (0x3000, 0x3300),
+                (0x4000, 0x4200),
+                (0x4400, 0x4800),
+                (0x5000, 0x5100),
+                (0x5300, 0x5600),
+            ]
+        );
+        // With max_gap = 0x1000, safe gaps bridge while every `cards_own`
+        // boundary still blocks bridging and no output byte overlaps `cards_own`:
+        let merged = coalesce_dirty(dirty, &cards_own_at_flush, 0x1000, 0x10_0000);
+        assert_eq!(
+            merged,
+            vec![
+                (0x2100, 0x3300), // [0x2100, 0x2400) + safe gap [0x2400, 0x3000) + [0x3000, 0x3300)
+                (0x4000, 0x4200), // cannot bridge from 0x3300 across [0x3300, 0x3500)
+                (0x4400, 0x5100), // split around [0x4200, 0x4400), bridges safe gap [0x4800, 0x5000)
+                (0x5300, 0x5600), // cannot bridge across [0x5100, 0x5300)
+            ]
+        );
+        for &(a, b) in &merged {
+            for &(ca, cb) in &cards_own_at_flush {
+                assert!(b <= ca || a >= cb, "output [{a:#x}, {b:#x}) overlapped cards_own [{ca:#x}, {cb:#x})");
+            }
+        }
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -2162,5 +2689,217 @@ mod tests {
             "heapfeed outside() ({ANNOUNCE} announcements, 4 cards_own ranges): old={old_outside_ms:.2} ms -> new={new_outside_ms:.2} ms ({:.2}x)",
             old_outside_ms / new_outside_ms
         );
+    }
+
+    #[test]
+    fn pad_fill_only_inside_the_heap_and_outside_the_card_own() {
+        let end = 0x2000;
+        let own = [(0x1F80, 0x1FA0)];
+        // 20 bytes at 0x1FE0: 12 of pad, inside the heap and clear of the card's own.
+        assert_eq!(pad_fillable(20, 0x1FE0, end, &own), Some(12));
+        // The pad may end exactly where the card's own begins...
+        assert_eq!(pad_fillable(20, 0x1F74, end, &own), Some(12));
+        // ...or begin exactly where it ends.
+        assert_eq!(pad_fillable(20, 0x1FA0, end, &own), Some(12));
+        // The pad [0x1F90, 0x1F9C) meets the card's own.
+        assert_eq!(pad_fillable(20, 0x1F90, end, &own), None);
+        // The pad [0x1FF8, 0x2004) is past the heap's end.
+        assert_eq!(pad_fillable(20, 0x1FF8, end, &own), None);
+        // On the piece's bound: no pad.
+        assert_eq!(pad_fillable(32, 0x1FE0, end, &own), None);
+        assert_eq!(pad_fillable(0, 0x1FE0, end, &own), None);
+    }
+
+    #[test]
+    fn gap_fill_only_aligned_arena_backed_small_gaps_inside_the_heap_and_outside_the_card_own() {
+        let (start, end) = (0x1000, 0x10000);
+        // 4096 bytes (the most): filled; one more: not.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2001, 0x100, start, end, &[]), None);
+        // Not on the cut's bound: its cut is longer than the gap, so the pad
+        // would lie over the next copy's destination (never filled).
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x101F, 0x100, start, end, &[]), None);
+        // The copy before the gap is a buffer of its own: nothing to coalesce with.
+        assert_eq!(gap_fillable(None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        // The copy after the gap is a buffer of its own (over `ARENA_PIECE_MOST`): the gap cannot join it.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, (4 << 20) + 1, start, end, &[]), None);
+        // At `ARENA_PIECE_MOST` it is still an arena piece: filled.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 4 << 20, start, end, &[]), Some(0x1000));
+        // Meets the card's own.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1500, 0x1600)]), None);
+        // Clear of it.
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1900, 0x1A00)]), Some(0x800));
+        // Outside the heap, or nothing to fill.
+        assert_eq!(gap_fillable(Some(0), 0x0800, 0x1000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0xFF00, 0x10010, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1000, 0x100, start, end, &[]), None);
+    }
+
+    #[test]
+    fn gap_joins_only_a_same_arena_contiguous_cut() {
+        // The gap's cut ends where the next piece begins, in one arena.
+        assert!(gap_joins(Some(0), 0x100, 0x20, Some(0), 0x120));
+        // Another arena.
+        assert!(!gap_joins(Some(0), 0x100, 0x20, Some(1), 0x120));
+        // The gap's cut has a pad between it and the next piece.
+        assert!(!gap_joins(Some(0), 0x100, 0x18, Some(0), 0x120));
+        // A buffer of its own.
+        assert!(!gap_joins(None, 0x100, 0x20, None, 0x120));
+        // The next piece is not right after it.
+        assert!(!gap_joins(Some(0), 0x100, 0x20, Some(0), 0x140));
+    }
+
+    #[test]
+    fn pad_and_gap_fill_merge_announcements_into_one_copy() {
+        // Mirrors `Feed::queue` on one arena: a run of announcements, each
+        // behind a gap filled with `gap_fillable` (kept only if `gap_joins`)
+        // and with its pad filled by `pad_fillable`, coalesced as
+        // `push_queued` does. Everything is one entry at the end, its cuts
+        // all accounted for.
+        struct Entry {
+            arena: Option<usize>,
+            offset: u64,
+            at: u64,
+            len: u64,
+            pieces: u32,
+        }
+        struct Sim {
+            start: usize,
+            end: usize,
+            own: Vec<(usize, usize)>,
+            queued: Vec<Entry>,
+            used: u64,
+            waiting: u32,
+        }
+        impl Sim {
+            fn cut(&mut self, len: u64) -> u64 {
+                let offset = self.used;
+                self.used += Staging::piece(len);
+                self.waiting += 1;
+                offset
+            }
+            fn queue_cut(&mut self, offset: u64, at: u64, len: u64, pad: Option<usize>) {
+                let queued_len = len + pad.unwrap_or(0) as u64;
+                if let Some(prev) = self.queued.last_mut()
+                    && let Some(merged) = can_coalesce_span(
+                        prev.arena, prev.offset, prev.at, prev.len, prev.pieces, Some(0), offset, at, queued_len,
+                    )
+                {
+                    prev.len = merged;
+                    prev.pieces += 1;
+                    return;
+                }
+                self.queued.push(Entry { arena: Some(0), offset, at, len: queued_len, pieces: 1 });
+            }
+            fn announce(&mut self, from: usize, to: usize) {
+                let last = self
+                    .queued
+                    .last()
+                    .map(|e| (e.arena, self.start + e.at as usize + e.len as usize, e.offset, e.len));
+                if let Some((last_arena, last_end, last_offset, last_len)) = last
+                    && let Some(gap) =
+                        gap_fillable(last_arena, last_end, from, (to - from) as u64, self.start, self.end, &self.own)
+                {
+                    let gap_offset = self.cut(gap as u64);
+                    if gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset)
+                        && gap_joins(Some(0), gap_offset, gap as u64, Some(0), self.used)
+                    {
+                        self.queue_cut(gap_offset, (last_end - self.start) as u64, gap as u64, None);
+                    } else {
+                        // Given back: the cut is not queued.
+                        self.waiting -= 1;
+                    }
+                }
+                let offset = self.cut((to - from) as u64);
+                let pad = pad_fillable((to - from) as u64, to, self.end, &self.own);
+                self.queue_cut(offset, (from - self.start) as u64, (to - from) as u64, pad);
+            }
+        }
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0, waiting: 0 };
+        // 16 bytes: no pad.
+        sim.announce(0x1010, 0x1020);
+        // 20 bytes: 12 of pad, which the next announcement begins on.
+        sim.announce(0x1020, 0x1034);
+        // A 16-byte gap and 16 bytes.
+        sim.announce(0x1050, 0x1060);
+        // A 32-byte gap and 16 bytes.
+        sim.announce(0x1080, 0x1090);
+        assert_eq!(sim.queued.len(), 1, "one copy");
+        assert_eq!(sim.queued[0].offset, 0);
+        assert_eq!(sim.queued[0].at, 0x10);
+        assert_eq!(sim.queued[0].len, 0x80);
+        assert_eq!(sim.queued[0].pieces, 6);
+        assert_eq!(sim.waiting, 6);
+    }
+
+    #[test]
+    fn a_gap_that_does_not_join_is_given_back() {
+        let (start, end) = (0x1000, 0x2000);
+        // 25 bytes of gap: not on the cut's bound, so not filled at all now.
+        assert_eq!(gap_fillable(Some(0), 0x1020, 0x1039, 0x100, start, end, &[]), None);
+        // 32 bytes: the cut is all of it, and the piece begins where it ends.
+        let gap = gap_fillable(Some(0), 0x1020, 0x1040, 0x100, start, end, &[]).unwrap();
+        assert_eq!(gap, 0x20);
+        assert!(gap_joins(Some(0), 0x10, gap as u64, Some(0), 0x10 + Staging::piece(gap as u64)));
+        // The announced piece rolled over into another arena: given back.
+        assert!(!gap_joins(Some(0), 0x10, gap as u64, Some(1), 0x10 + Staging::piece(gap as u64)));
+    }
+
+    #[test]
+    fn gap_continues_only_the_last_cut_of_its_arena() {
+        // The gap's cut begins where the last copy's ends.
+        assert!(gap_continues(Some(0), 0x100, 0x20, Some(0), 0x120));
+        // Another arena (a rollover).
+        assert!(!gap_continues(Some(0), 0x100, 0x20, Some(1), 0x120));
+        // A pad of the last cut was not queued: its piece ends past its copy.
+        assert!(!gap_continues(Some(0), 0x100, 0x18, Some(0), 0x120));
+        // A buffer of its own on either side.
+        assert!(!gap_continues(None, 0x100, 0x20, Some(0), 0x120));
+        assert!(!gap_continues(Some(0), 0x100, 0x20, None, 0x120));
+        // Overflow, not a gap after it.
+        assert!(!gap_continues(Some(0), u64::MAX, 16, Some(0), 0));
+        // The gap is not right after it.
+        assert!(!gap_continues(Some(0), 0x100, 0x20, Some(0), 0x140));
+    }
+
+    #[test]
+    fn a_gap_across_an_arena_rollover_is_not_queued() {
+        // The copy queued last is in arena 0, at 0x100 for 0x20 bytes.
+        let (last_arena, last_offset, last_len) = (Some(0), 0x100u64, 0x20u64);
+        // A rollover: the gap and the announced piece after it are cut in arena 1.
+        let (gap_arena, gap_offset, gap_len) = (Some(1), 0x0u64, 0x20u64);
+        let (piece_arena, piece_offset) = (Some(1), 0x20u64);
+        // The gap joins the announced piece...
+        assert!(gap_joins(gap_arena, gap_offset, gap_len, piece_arena, piece_offset));
+        // ...but not the copy before it: it is not queued.
+        assert!(!gap_continues(last_arena, last_offset, last_len, gap_arena, gap_offset));
+        assert!(
+            !(gap_continues(last_arena, last_offset, last_len, gap_arena, gap_offset)
+                && gap_joins(gap_arena, gap_offset, gap_len, piece_arena, piece_offset))
+        );
+        // In one arena, both hold: queued.
+        let gap_offset = 0x120;
+        assert!(gap_continues(last_arena, last_offset, last_len, Some(0), gap_offset));
+        assert!(gap_joins(Some(0), gap_offset, gap_len, Some(0), gap_offset + gap_len));
+    }
+
+    #[test]
+    fn a_trimmed_copy_keeps_its_parts_in_order_and_their_upload_offsets() {
+        // A queued copy [0x1140, 0x1180) reading upload memory from 0x800,
+        // with the card owning [0x1150, 0x1160) now: two parts, the second's
+        // upload offset as far on as its destination.
+        let (at, len, start, offset) = (0x140u64, 0x40u64, 0x1000usize, 0x800u64);
+        let own = [(0x1150usize, 0x1160usize)];
+        let parts: Vec<(u64, u64, u64)> = copy_parts(at, len, start, &own)
+            .into_iter()
+            .map(|(a, b)| (a as u64, offset + a as u64 - at, (b - a) as u64))
+            .collect();
+        assert_eq!(parts, vec![(0x140, 0x800, 0x10), (0x160, 0x820, 0x20)]);
+        // Wholly the card's own: nothing is sent.
+        assert_eq!(copy_parts(0x150, 0x10, start, &own).into_iter().count(), 0);
+        // Clear of it: one part, the whole copy.
+        let parts: Vec<_> = copy_parts(0x100, 0x40, start, &own).into_iter().collect();
+        assert_eq!(parts, vec![(0x100, 0x140)]);
     }
 }

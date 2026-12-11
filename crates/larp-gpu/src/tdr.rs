@@ -55,7 +55,12 @@ impl Tdr {
 
 /// A DWORD value under [`KEY`]; `None` when it is missing or not a DWORD.
 fn dword(name: &str) -> Option<u32> {
-    let key = wide(KEY);
+    dword_at(KEY, name)
+}
+
+/// A DWORD value under `key`; `None` when it is missing or not a DWORD.
+pub(crate) fn dword_at(key: &str, name: &str) -> Option<u32> {
+    let key = wide(key);
     let name = wide(name);
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;
@@ -81,6 +86,36 @@ fn wide(s: &str) -> Vec<u16> {
 
 fn shown(value: Option<u32>) -> String {
     value.map_or_else(|| "default".to_owned(), |v| v.to_string())
+}
+
+/// The file beside `larp.exe` that says the last run ended in a device
+/// removal while `TdrDelay` was below [`ROOMY_DELAY`]; `larp run` reads it at
+/// the next start to offer `larp tdr --delay 10` (`apps/larp` `tdr_cmd.rs`).
+pub const REMOVAL_MARK: &str = "tdr-offer.mark";
+
+/// The `TdrDelay`, seconds, from which no offer is made.
+pub const ROOMY_DELAY: u32 = 10;
+
+/// Called once when the host device is found removed: with a short
+/// `TdrDelay` (Windows' default is 2 s), says how to give slow frames room
+/// and leaves [`REMOVAL_MARK`] for the next start. Never fails the run.
+pub(crate) fn note_removal() {
+    let tdr = Tdr::read();
+    if tdr.delay.unwrap_or(2) >= ROOMY_DELAY {
+        return;
+    }
+    tracing::error!(
+        delay = %shown(tdr.delay),
+        "device removal with a short GPU timeout (TdrDelay): a frame slower than that is \
+         reset by Windows; `larp tdr --delay {ROOMY_DELAY}` as Administrator raises it \
+         (takes effect after a restart)"
+    );
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    if let Some(dir) = dir {
+        let _ = std::fs::write(dir.join(REMOVAL_MARK), b"device removal, short TdrDelay\n");
+    }
 }
 
 /// Logs the values, and warns when a GPU hang would freeze the PC or stop

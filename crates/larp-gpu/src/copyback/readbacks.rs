@@ -429,21 +429,24 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     }
     let mut writes: Vec<(Arc<Readback>, Arc<Shadow>, Vec<_>)> = Vec::new();
     for run in runs {
-        for Writes { shadow, mut ranges } in run.readback_writes() {
-            let Some(rb) = shadow.readback().cloned() else { continue };
-            ranges.retain_mut(|(from, to)| {
-                *from = from.saturating_sub(rb.start);
-                *to = to.saturating_sub(rb.start).min(rb.len);
-                *from < *to
-            });
+        run.for_each_readback_write(|w| {
+            let Some(rb) = w.shadow.readback().cloned() else { return };
+            let mut ranges: Vec<(usize, usize)> = Vec::new();
+            for &(a, b) in &w.ranges {
+                let from = a.saturating_sub(rb.start);
+                let to = b.saturating_sub(rb.start).min(rb.len);
+                if from < to {
+                    ranges.push((from, to));
+                }
+            }
             if ranges.is_empty() {
-                continue;
+                return;
             }
             match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
                 Some((_, _, merged)) => merged.extend(ranges),
-                None => writes.push((rb, shadow, ranges)),
+                None => writes.push((rb, w.shadow.clone(), ranges)),
             }
-        }
+        });
     }
     if !writes.is_empty() {
         add(WRITER_SUBMISSIONS, 1);
@@ -496,7 +499,19 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        // Targeted UAV barriers per unique source card buffer (avoids a full-GPU drain).
+        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(copies.len());
+        let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(copies.len());
+        for c in copies {
+            let raw = windows::core::Interface::as_raw(&c.shadow.buffer);
+            if !seen.contains(&raw) {
+                seen.push(raw);
+                barriers.push(crate::host::uav_barrier_for(&c.shadow.buffer));
+            }
+        }
+        if !barriers.is_empty() {
+            list.ResourceBarrier(&barriers);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

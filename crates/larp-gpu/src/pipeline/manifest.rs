@@ -45,10 +45,13 @@ const VERSION: &[u8] = b"warm-manifest-v1";
 const IDENTITY: usize = 32;
 const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
+/// [`load`]'s word for a manifest of another identity.
+const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, stall and crash diagnostics, and this switch
+/// itself.
+const RUNTIME_ONLY: [&str; 26] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,9 +67,53 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
+    // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
+    // recording-thread count (`apps/larp` `subrender`): neither reaches a
+    // pipeline's description, so live A/B of either keeps the manifest.
+    "LARP_DSP_REVERB",
+    "LARP_SUBRENDER_WORKERS",
+    // The input mapping and button prompts, and the mouse and driving knobs
+    // with them: the play launchers set different values of the first four
+    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
+    // all of them are read in `larp_hle`'s input module (`gameinput`) or in
+    // the host's window - none reaches a pipeline's description or a
+    // translation's settings. Leaving them in the identity threw the warm
+    // manifest away every time a run switched between launchers (say
+    // keyboard/mouse to a pad), and the whole description of 2,365 drawn
+    // pipelines was then made again: a minute or more of worker time, on
+    // every change of controller.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do these folders and files, which say where larp keeps or finds
+/// things outside the title's pipelines: its data, the blobs' folder (which
+/// is in the identity as the folder itself), captures, the input script,
+/// controls, and the upscaler, frame generation and pad libraries. Moving
+/// one, or writing it with quotes, kept no manifest before. Not
+/// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
+/// `LARP_GAME_DIR`, the title itself.
+const PLACES: [&str; 11] = [
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_CAPTURE",
+    "LARP_INPUT_SCRIPT",
+    "LARP_CONTROLS_INI",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_DITTOSR_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_SDL_PATH",
+    "LARP_MFG_UNLOCKER_DLL",
+];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,7 +210,7 @@ pub(crate) fn load() {
     let (entries, found) = match std::fs::read(&path) {
         Ok(bytes) => match decode(&bytes, &identity) {
             Some(entries) => (entries, "this build's"),
-            None => (Entries::new(), "another build's, replaced at the next save"),
+            None => (Entries::new(), STALE),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => (Entries::new(), "none"),
         Err(e) => {
@@ -179,6 +226,14 @@ pub(crate) fn load() {
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
+    } else if found == STALE {
+        // Every pipeline is then described again (a minute or more): say
+        // so where a release build's log shows it.
+        tracing::info!(
+            ?mode,
+            ms,
+            "pipeline warm manifest: made under another build, driver or LARP_* variables that change a pipeline; not used, written anew"
+        );
     } else {
         tracing::debug!(file = found, ?mode, ms, "pipeline warm manifest: no entries");
     }
@@ -195,6 +250,32 @@ pub(crate) fn expected(key: &str) -> Option<String> {
     let key = hex16(key)?;
     let name = *state(loaded).entries.get(&key)?;
     Some(to_hex(&name))
+}
+
+fn contains_batch_in(mode: Mode, entries: &Entries, keys: &[&str], out: &mut [bool]) {
+    debug_assert_eq!(keys.len(), out.len());
+    out.fill(false);
+    if mode != Mode::On || keys.is_empty() {
+        return;
+    }
+    for (key, slot) in keys.iter().zip(out.iter_mut()) {
+        *slot = hex16(key).is_some_and(|k| entries.contains_key(&k));
+    }
+}
+
+/// For each `key` in `keys`, sets `out[i]` to `true` when the manifest is
+/// active in [`Mode::On`] and contains an entry for `key`. Takes the
+/// manifest lock at most once for the whole batch.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn contains_batch(keys: &[&str], out: &mut [bool]) {
+    debug_assert_eq!(keys.len(), out.len());
+    out.fill(false);
+    let Some(loaded) = MANIFEST.get() else { return };
+    if loaded.mode != Mode::On || keys.is_empty() {
+        return;
+    }
+    let state = state(loaded);
+    contains_batch_in(loaded.mode, &state.entries, keys, out);
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -461,6 +542,7 @@ fn translation_settings() -> [u8; 32] {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&[u8::from(larp_shader::emit::host_uses_native_f16())]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
@@ -530,6 +612,7 @@ fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
         && !RUNTIME_ONLY.contains(&key.as_str())
+        && !PLACES.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
 }
 
@@ -600,7 +683,9 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
+            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
+            "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX", "LARP_CONTROLS", "LARP_PROMPTS",
+            "LARP_MOUSE_CAMERA", "LARP_KEYBOARD_DRIVING", "LARP_VEHICLE_AUTO_CENTER",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -609,16 +694,55 @@ mod tests {
     }
 
     #[test]
-    fn changing_tracy_settings_reuses_the_warm_manifest() {
+    fn changing_runtime_knobs_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [
+            ("LARP_TRACY_FINE", "1"),
+            ("LARP_TRACY_WAIT", "10"),
+            ("LARP_DSP_REVERB", "0"),
+            ("LARP_SUBRENDER_WORKERS", "6"),
+            // The play launchers' values, as they differ between them.
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "keys"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
+        ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
                 .unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
         }
+    }
+
+    /// The stall, stack-dump and watchdog switches only change what a run
+    /// reports or whether the title's watchdog may end it, so turning one on
+    /// for a diagnostic run keeps the normal run's manifest, and the other
+    /// way round. A description input still changes the identity.
+    #[test]
+    fn diagnostic_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_STALL_S", "20"),
+            ("LARP_STALL_S", "0"),
+            ("LARP_STACKS", "10,60"),
+            ("LARP_STACKS_AT_KILL", "1"),
+            ("LARP_TITLE_WATCHDOG", "0"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a
@@ -634,6 +758,34 @@ mod tests {
         for knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
+        for place in PLACES {
+            assert!(!affects_blobs(OsStr::new(place)), "{place}");
+        }
+    }
+
+    /// A run with its data, captures and input script somewhere else (as a
+    /// test harness or a second install does) keeps the manifest.
+    #[test]
+    fn moving_larps_own_folders_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut moved = base.clone();
+        moved.env.extend(blob_env(
+            [
+                ("LARP_DATA_DIR", "D:\\runs\\a\\data"),
+                ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
+                ("LARP_INPUT_SCRIPT", "0:A;3:A"),
+                ("LARP_DLSS_PATH", "D:\\dlss"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        let entries = decode(&bytes, &moved.identity()).expect("a folder invalidated the manifest");
+        assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        // A shader replacement folder still does.
+        let mut replaced = base.clone();
+        replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
+        assert!(decode(&bytes, &replaced.identity()).is_none());
     }
 
     fn name(n: u8) -> [u8; 16] {
@@ -765,5 +917,78 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn contains_batch_respects_mode_and_entries() {
+        let mut entries = Entries::new();
+        let k1 = to_hex(&name(1));
+        let k2 = to_hex(&name(2));
+        assert!(note_into(&mut entries, &k1, &to_hex(&name(0xaa))));
+        let keys = [k1.as_str(), k2.as_str(), "bad-key"];
+        let mut out = [true; 3];
+        contains_batch_in(Mode::On, &entries, &keys, &mut out);
+        assert_eq!(out, [true, false, false]);
+        contains_batch_in(Mode::Verify, &entries, &keys, &mut out);
+        assert_eq!(out, [false, false, false]);
+        contains_batch_in(Mode::Off, &entries, &keys, &mut out);
+        assert_eq!(out, [false, false, false]);
+        contains_batch(&[], &mut []);
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn manifest_contains_batch_benchmark() {
+        use std::sync::Mutex;
+        use std::time::Instant;
+
+        const ENTRIES: usize = 8_000;
+        const BATCH: usize = 512;
+        const ROUNDS: usize = 200;
+
+        let mut entries = Entries::new();
+        for i in 0..ENTRIES {
+            let mut key_bytes = [0u8; 16];
+            key_bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            entries.insert(key_bytes, name(0xaa));
+        }
+        let query_keys: Vec<String> = (0..BATCH)
+            .map(|i| {
+                let mut key_bytes = [0u8; 16];
+                key_bytes[..8].copy_from_slice(&((i * 13) as u64).to_le_bytes());
+                to_hex(&key_bytes)
+            })
+            .collect();
+        let query_refs: Vec<&str> = query_keys.iter().map(String::as_str).collect();
+        let locked = Mutex::new(entries);
+
+        let t_per_key = Instant::now();
+        let mut hits_per_key = 0usize;
+        for _ in 0..ROUNDS {
+            for &k in &query_refs {
+                let guard = locked.lock().unwrap();
+                if hex16(k).is_some_and(|h| guard.contains_key(&h)) {
+                    hits_per_key += 1;
+                }
+            }
+        }
+        let per_key_ms = t_per_key.elapsed().as_secs_f64() * 1000.0;
+
+        let t_batch = Instant::now();
+        let mut out = vec![false; query_refs.len()];
+        let mut hits_batch = 0usize;
+        for _ in 0..ROUNDS {
+            let guard = locked.lock().unwrap();
+            contains_batch_in(Mode::On, &guard, &query_refs, &mut out);
+            hits_batch += out.iter().filter(|&&b| b).count();
+        }
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits_per_key, hits_batch);
+
+        println!(
+            "BENCH_PR_C_MANIFEST queries={} per_key_lock_ms={per_key_ms:.2} batched_lock_ms={batch_ms:.2} speedup={:.2}x",
+            BATCH * ROUNDS,
+            per_key_ms / batch_ms.max(0.001),
+        );
     }
 }

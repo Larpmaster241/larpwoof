@@ -132,6 +132,24 @@ cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
+### Building for a CPU without AVX-512
+
+Without a target flag, the build uses every instruction of the CPU that builds it. An `.exe` built on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th gen and newer) stops on an AVX2-only CPU with `0xC000001D` (invalid instruction) before it writes a log. Pin the AVX2 baseline when the build must also start on those CPUs:
+
+```powershell
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+cargo build --release -p larp
+Remove-Item Env:RUSTFLAGS
+```
+
+`x86-64-v3` needs AVX2, BMI2 and FMA. Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has them. `tools\build-windows-intel.ps1` does the same for `larp.exe` and the diagnostics build:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-intel.ps1
+```
+
+It writes `dist\intel-x86-64-v3\larp.exe` and `larp-diag.exe`. Copy them into `Larp\bin\`.
+
 ### Running a source build in place
 
 `cargo build --release -p larp` makes `target\release\larp.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\larp.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `larp.exe` into a FULL package's `Larp\bin\` (above) gives it all of them. To run `target\release\larp.exe` where it was built, give it each piece:

@@ -117,6 +117,11 @@ const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
+/// The largest thread-group dimension kept from a native program. No valid
+/// dispatch declares a dimension past 1024 (D3D and Vulkan cap one there),
+/// and 1024^3 fits `u32`, so a product of the three kept dimensions cannot
+/// overflow downstream.
+const MAX_THREADS_DIM: u32 = 1024;
 const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
@@ -340,6 +345,26 @@ impl ComputeIo {
     pub fn lds_bytes(&self) -> u32 {
         (self.rsrc2 >> 15 & 0x1FF) * 512
     }
+
+    /// Threads in the group (see [`group_threads`]).
+    pub fn group_threads(&self) -> u32 {
+        group_threads(&self.threads)
+    }
+}
+
+/// Threads in a group of `threads` per dimension, saturated at `u32::MAX`.
+/// A crafted size whose product passes `u32::MAX` overflowed a plain `u32`
+/// product, which panics in debug builds and wraps in release ones.
+pub(crate) fn group_threads(threads: &[u32; 3]) -> u32 {
+    threads.iter().fold(1, |a, &b| a.saturating_mul(b))
+}
+
+/// A parsed thread-group size with each dimension clamped to
+/// [`MAX_THREADS_DIM`], so products of the three never overflow `u32`
+/// downstream ([`group_threads`] also saturates, for programs built here
+/// rather than parsed).
+fn clamped_threads(threads: [u32; 3]) -> [u32; 3] {
+    threads.map(|n| n.min(MAX_THREADS_DIM))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -584,11 +609,11 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             HwStage::Vs => vs_io(stage_data)?,
             HwStage::Cs => StageIo::Cs(ComputeIo {
                 rsrc2: u32_at(stage_data, CS_RSRC2)?,
-                threads: [
+                threads: clamped_threads([
                     u32_at(stage_data, CS_THREADS)?,
                     u32_at(stage_data, CS_THREADS + 4)?,
                     u32_at(stage_data, CS_THREADS + 8)?,
-                ],
+                ]),
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
             _ => StageIo::None,
@@ -719,4 +744,32 @@ fn le32(entry: &[u8], at: usize) -> u32 {
 fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     data.get(start..start.checked_add(usize::try_from(len).ok()?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parsed_thread_dimensions_are_clamped() {
+        assert_eq!(clamped_threads([u32::MAX, u32::MAX, u32::MAX]), [1024, 1024, 1024]);
+        assert_eq!(clamped_threads([65536, 64, 1]), [1024, 64, 1]);
+        // Valid sizes are kept as declared.
+        for valid in [[64, 1, 1], [8, 8, 1], [1024, 1024, 64], [0, 1, 1]] {
+            assert_eq!(clamped_threads(valid), valid);
+        }
+        // No product of kept dimensions overflows `u32` (this panics in a
+        // debug build if it does).
+        assert_eq!(clamped_threads([u32::MAX; 3]).iter().product::<u32>(), 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn group_threads_saturates_instead_of_overflowing() {
+        assert_eq!(group_threads(&[u32::MAX, u32::MAX, u32::MAX]), u32::MAX);
+        assert_eq!(group_threads(&[65536, 65536, 1]), u32::MAX);
+        assert_eq!(group_threads(&[u32::MAX, 2, 1]), u32::MAX);
+        assert_eq!(group_threads(&[8, 8, 1]), 64);
+        let cs = ComputeIo { rsrc2: 0, threads: [u32::MAX, 2, 1] };
+        assert_eq!(cs.group_threads(), u32::MAX);
+    }
 }

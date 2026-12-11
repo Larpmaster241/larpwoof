@@ -535,6 +535,18 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    if super::lower::legacy_mul_forms_enabled() {
+        f.u64(99);
+        any = true;
+    }
+    if super::lower::minmax_nonzero_enabled() {
+        f.u64(100);
+        any = true;
+    }
+    if super::lower::med3_clamp_enabled() {
+        f.u64(101);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

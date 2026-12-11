@@ -26,10 +26,12 @@ mod barriers;
 mod byteviews;
 mod pix;
 mod made;
+mod ahead;
 mod heaps;
 mod sparse;
 pub mod cardmem;
 mod hostmem;
+mod drivercache;
 mod poolheap;
 mod ownedslab;
 mod copyheaps;
@@ -144,7 +146,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    on_failure, on_frame_thread, on_recording_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

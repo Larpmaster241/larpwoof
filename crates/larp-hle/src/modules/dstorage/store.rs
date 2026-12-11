@@ -1,6 +1,6 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! The decoded-result store: the bytes a BCPack or zlib request with a file
+//! source decoded to, kept across runs so that the same request again is a
+//! read of the store and a copy, with no inflate and no BCPack decode.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -258,8 +258,6 @@ fn identity() -> [u8; 32] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part);
     }
-    // the A/B switch changes what the decoder writes for BC7
-    hash.update(&[u8::from(larp_formats::bcpack::old_bc7_reading())]);
     *hash.finalize().as_bytes()
 }
 
@@ -621,21 +619,34 @@ impl Key {
     }
 }
 
+/// Whether a request of `options` decodes (zlib, BCPack or both), and so
+/// is one the store serves and keeps; a plain copy is not.
+fn decodes(options: u64) -> bool {
+    options & (BCPACK | ZLIB) != 0
+}
+
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
     file: &'a FileId,
 }
 
-/// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// The store's interest in a request: a BCPack or zlib request (or both)
+/// from a file the store can tell apart, while the store is open. zlib alone
+/// is stored too: on a 6-core laptop the title asked for ~74,000 zlib
+/// requests a minute, most of them again, and their inflate took a core of
+/// its own beside a CPU the title's recording already filled; a hit reads
+/// more bytes than the source, from the same NVMe drive.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    wanted_in(STATE.load(Acquire), request, file)
+}
+
+/// [`wanted`] with the store in `state`.
+fn wanted_in<'a>(state: u8, request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
+    if !decodes(request.options) {
         return None;
     }
-    match STATE.load(Acquire) {
+    match state {
         LOADING | READY => {}
         _ => return None,
     }
@@ -878,7 +889,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): BCPack and zlib requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -983,9 +994,9 @@ mod tests {
         }
     }
 
-    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
-        let req = Request {
-            options: BCPACK,
+    fn fake_request(options: u64, offset: u64, len: u32) -> Request {
+        Request {
+            options,
             destination: std::ptr::null_mut(),
             _page_offset: 0,
             destination_size: len,
@@ -995,8 +1006,11 @@ mod tests {
             intermediate_size: 0,
             tag: 0,
             name: std::ptr::null(),
-        };
-        Key::of(file, &req)
+        }
+    }
+
+    fn fake_key(file: &FileId, offset: u64, len: u32) -> Key {
+        Key::of(file, &fake_request(BCPACK, offset, len))
     }
 
     fn make_entry(file: &FileId, offset: u64, payload: Vec<u8>) -> Entry {
@@ -1007,6 +1021,35 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn zlib_alone_bcpack_and_both_are_stored_a_plain_copy_is_not() {
+        assert!(decodes(ZLIB));
+        assert!(decodes(BCPACK));
+        assert!(decodes(ZLIB | BCPACK));
+        assert!(!decodes(0));
+        assert!(!decodes(MEMORY_SOURCE));
+    }
+
+    /// The whole gate, not only `decodes`: a zlib-only request from a known
+    /// file is wanted while the store is open, under a key of its own.
+    #[test]
+    fn a_zlib_only_request_from_a_known_file_is_wanted() {
+        let file = fake_file(r"C:\game\a.rpf");
+        let zlib = fake_request(ZLIB, 4096, 8192);
+        for state in [LOADING, READY] {
+            let w = wanted_in(state, &zlib, Some(&file)).expect("zlib alone is wanted");
+            assert!(w.key == Key::of(&file, &zlib));
+            assert!(w.key != fake_key(&file, 4096, 8192), "BCPack keys apart");
+        }
+        assert!(wanted_in(READY, &fake_request(BCPACK | ZLIB, 0, 64), Some(&file)).is_some());
+        assert!(wanted_in(READY, &fake_request(0, 0, 64), Some(&file)).is_none());
+        let from_memory = fake_request(ZLIB | MEMORY_SOURCE, 0, 64);
+        assert!(wanted_in(READY, &from_memory, Some(&file)).is_none());
+        assert!(wanted_in(READY, &zlib, None).is_none());
+        assert!(wanted_in(FAILED, &zlib, Some(&file)).is_none());
+        assert!(wanted_in(OFF, &zlib, Some(&file)).is_none());
     }
 
     #[test]

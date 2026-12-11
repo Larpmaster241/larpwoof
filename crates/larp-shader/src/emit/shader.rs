@@ -37,6 +37,12 @@ pub const SLOT_STRIDES: u8 = 255;
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Sentinel written into [`SLOT_STRIDES`] (`t255`) for a constant buffer view
+/// (`View::Constant`), distinguishing a genuine CBV from a non-buffer / null /
+/// texture slot (`0`) in shaders that index `ResourceHeap`. Fits inside
+/// [`VIEW_STRIDE_BITS`] so [`VIEW_INTEGER`] / [`VIEW_SIGNED`] stay clear and
+/// `slot_stride()` preserves it verbatim (real buffer strides are at most 2048).
+pub const SLOT_STRIDE_CBV: u32 = VIEW_STRIDE_BITS;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) move the
 /// channels' low 16 bits, not halves converted to and from floats (the
@@ -231,6 +237,8 @@ pub(crate) mod flags {
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Native SM 6.2 16-bit types: `LowPrecisionPresent` (bit 5) + `UseNativeLowPrecision` (bit 23).
+    pub const NATIVE_LOW_PRECISION: u64 = (1 << 5) | (1 << 23);
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -856,13 +864,17 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            if super::host_uses_wave32() && super::w32_barrier_opt() {
+                passes |= super::bitcode::opt::BARRIERS;
+            }
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION, used.native_low_precision),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
@@ -873,6 +885,7 @@ impl Shader {
                 }
             }
         }
+        self.m.native_low_precision = self.flags & flags::NATIVE_LOW_PRECISION != 0;
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1218,6 +1231,9 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
+        }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
         }
@@ -1385,6 +1401,71 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn w32_barrier_opt_finish_is_noop_on_wave64_host() {
+        struct Reset(Option<bool>, Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::super::TEST_W32_BARRIER_OPT.set(self.0);
+                super::super::lower::TEST_HOST_WAVE32.set(self.1);
+            }
+        }
+        let _guard = Reset(
+            super::super::TEST_W32_BARRIER_OPT.get(),
+            super::super::lower::TEST_HOST_WAVE32.get(),
+        );
+
+        let build = |wave32: bool, opt_on: bool| {
+            super::super::lower::TEST_HOST_WAVE32.set(Some(wave32));
+            super::super::TEST_W32_BARRIER_OPT.set(Some(opt_on));
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            let b = s.entry;
+            let mode9 = s.m.i32(9);
+            let voidt = s.t.void;
+            // Consecutive TGSM barriers before ret: BARRIERS eliminates them on Wave32,
+            // while Wave64 must leave the emitted DXIL bit-identical to opt_on=false.
+            s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
+            s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+
+        let w64_off = build(false, false);
+        let w64_on = build(false, true);
+        let w32_off = build(true, false);
+        let w32_on = build(true, true);
+
+        assert_eq!(
+            w64_on, w64_off,
+            "LARP_W32_BARRIER_OPT=1 must be a bit-exact no-op on Wave64 hosts"
+        );
+        assert_eq!(w32_off, w64_off);
+        assert!(
+            w32_on.len() < w32_off.len(),
+            "LARP_W32_BARRIER_OPT=1 should still run BARRIERS on Wave32 hosts"
+        );
+    }
+
+    #[test]
+    fn slot_stride_cbv_sentinel_is_distinct_from_null_and_flags() {
+        assert_ne!(SLOT_STRIDE_CBV, 0, "CBV sentinel must not collide with null/non-buffer (0)");
+        assert_eq!(
+            SLOT_STRIDE_CBV & VIEW_STRIDE_BITS,
+            SLOT_STRIDE_CBV,
+            "CBV sentinel must survive slot_stride() masking with VIEW_STRIDE_BITS"
+        );
+        assert_eq!(
+            SLOT_STRIDE_CBV & (VIEW_INTEGER | VIEW_SIGNED),
+            0,
+            "CBV sentinel must not overlap typed-buffer integer/signed flags"
+        );
+        assert!(
+            SLOT_STRIDE_CBV > 2048,
+            "CBV sentinel must exceed every valid D3D12 structured buffer stride"
+        );
     }
 }
 

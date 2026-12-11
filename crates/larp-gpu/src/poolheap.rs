@@ -184,12 +184,23 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a placed resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
+/// its memory is other members' too, so what it held before the title took
+/// it into use again is not what it was left with.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    unsafe { resource.GetPrivateData(&KEY, &mut size, None) }.is_ok() && size != 0
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
     match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
@@ -271,6 +282,18 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
 enum Why {
     Busy,
     NoHeap,
+}
+
+/// WDDM residency priority for alias-pool heap `heap_index`: Tier-2 unified
+/// heaps (`one_heap`) and Tier-1 RT/DS heaps (`heap_index == 0`) hold active
+/// render targets and depth buffers (`Critical`), while Tier-1 non-RT/DS
+/// texture and buffer heaps hold per-pass UAV/scratch resources (`Elevated`).
+fn heap_residency_priority(one_heap: bool, heap_index: usize) -> crate::residency::Priority {
+    if one_heap || heap_index == 0 {
+        crate::residency::Priority::Critical
+    } else {
+        crate::residency::Priority::Elevated
+    }
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -405,6 +428,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        crate::residency::set_heap(&host.device, &heap, heap_residency_priority(one_heap, n));
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -487,4 +511,20 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heap_residency_priority;
+    use crate::residency::Priority;
+
+    #[test]
+    fn alias_pool_heap_residency_matches_tier_and_heap_kind() {
+        // Tier-2 unified heap holds active RT/DS alongside pass resources -> Critical.
+        assert_eq!(heap_residency_priority(true, 0), Priority::Critical);
+        // Tier-1 split heaps: 0 = RT/DS -> Critical; 1 = non-RT/DS textures, 2 = buffers -> Elevated.
+        assert_eq!(heap_residency_priority(false, 0), Priority::Critical);
+        assert_eq!(heap_residency_priority(false, 1), Priority::Elevated);
+        assert_eq!(heap_residency_priority(false, 2), Priority::Elevated);
+    }
 }

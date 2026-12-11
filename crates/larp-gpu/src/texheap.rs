@@ -45,20 +45,27 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        residency_priority: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        small_candidate: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut [u64; 3], bytes: *mut [u64; 3]);
 }
 
 /// The size of a heap of the pools' on a card of 10 GiB or more: textures of
@@ -112,7 +119,15 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let block = block_for(dedicated);
                     CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    let residency_priority = i32::from(crate::residency::enabled());
+                    larp_d3d12ma_create(
+                        host.device.as_raw(),
+                        adapter.as_raw(),
+                        block,
+                        residency_priority,
+                        &mut allocator,
+                    )
+                    .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -157,6 +172,7 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            small_candidate(&*desc).into(),
             &mut texture,
             &mut bytes,
             &mut how,
@@ -175,8 +191,14 @@ pub(crate) fn texture(
         return None;
     }
     match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        1 => {
+            crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+            crate::ahead::count(crate::ahead::counter::TEX_PAST_TARGET);
+        }
+        2 => {
+            crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
+            crate::ahead::count(crate::ahead::counter::TEX_OWN_HEAP);
+        }
         _ => {}
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
@@ -187,6 +209,24 @@ pub(crate) fn texture(
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some(unsafe { ID3D12Resource::from_raw(texture) })
+}
+
+fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
+    let Some((bytes, block)) = crate::resource::element(desc.Format.0 as u32) else { return true };
+    desc.Width.div_ceil(block).checked_mul(u64::from(desc.Height).div_ceil(block))
+        .and_then(|count| count.checked_mul(bytes)).is_some_and(|minimum| minimum <= 65536)
+}
+
+#[test]
+fn small_alignment_counts_one_slice_not_the_array() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut desc = D3D12_RESOURCE_DESC { Width: 128, Height: 128, DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM, ..Default::default() };
+    assert!(small_candidate(&desc));
+    desc.Width += 1;
+    assert!(!small_candidate(&desc));
+    desc.Width = u64::MAX;
+    assert!(!small_candidate(&desc));
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
@@ -208,12 +248,11 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
-    let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+    let pools = pool_blocks()?;
+    let (mut all, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
-    unsafe {
-        larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
-        larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
-    }
+    unsafe { larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken) };
+    let (count, pooled) = pools.iter().fold((0, 0), |(c, b), [pc, pb]| (c + pc, b + pb));
     Some([count, pooled, all])
 }
 
@@ -228,5 +267,94 @@ mod tests {
         assert_eq!(block_for(12 << 30), BLOCK);
         assert_eq!(block_for(0), BLOCK);
         assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+}
+
+/// Per pool (textures that are no targets, targets, textures on 4 KiB): its
+/// heaps and their bytes; `None` before the first texture (the allocator is
+/// never made for this). A pass over each pool's heaps under its lock: for
+/// a sample off the threads that place textures (`crate::ahead`), not for a
+/// frame.
+pub(crate) fn pool_blocks() -> Option<[[u64; 2]; 3]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut count, mut bytes) = ([0u64; 3], [0u64; 3]);
+    // SAFETY: the allocator is live for the run; the out arrays are ours,
+    // three each, as the shim writes.
+    unsafe { larp_d3d12ma_blocks(allocator.0, &mut count, &mut bytes) };
+    Some(std::array::from_fn(|i| [count[i], bytes[i]]))
+}
+
+#[cfg(test)]
+mod search_tests {
+    //! The allocator's search of one heap (`BlockMetadata_TLSF::
+    //! CreateAllocationRequest`), on virtual blocks: no device.
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_test_heap(pieces: u32, piece: u64) -> *mut c_void;
+        fn larp_d3d12ma_test_ask(heap: *mut c_void, bytes: u64, align: u64, rounds: u32) -> u32;
+        fn larp_d3d12ma_test_heap_free(heap: *mut c_void);
+    }
+
+    const PIECE: u64 = 64 << 10;
+
+    /// A heap of `pieces` 64 KiB pieces with every other one free.
+    struct Fragmented(*mut c_void);
+
+    impl Fragmented {
+        fn new(pieces: u32) -> Self {
+            // SAFETY: a plain function of the shim's; no device is used.
+            let heap = unsafe { larp_d3d12ma_test_heap(pieces, PIECE) };
+            assert!(!heap.is_null());
+            Self(heap)
+        }
+
+        /// How many of `rounds` requests for `bytes` the heap refuses.
+        fn refused(&self, bytes: u64, rounds: u32) -> u32 {
+            // SAFETY: the heap is live until drop.
+            unsafe { larp_d3d12ma_test_ask(self.0, bytes, PIECE, rounds) }
+        }
+
+        /// What one refusal of two pieces' bytes takes: the least of
+        /// several timed runs.
+        fn refusal(&self, rounds: u32) -> Duration {
+            let run = || {
+                let from = Instant::now();
+                assert_eq!(self.refused(2 * PIECE, rounds), rounds);
+                from.elapsed() / rounds
+            };
+            (0..7).map(|_| run()).min().unwrap()
+        }
+    }
+
+    impl Drop for Fragmented {
+        fn drop(&mut self) {
+            // SAFETY: made by `new`, freed once.
+            unsafe { larp_d3d12ma_test_heap_free(self.0) }
+        }
+    }
+
+    #[test]
+    fn a_fragmented_heap_places_what_fits_and_refuses_what_does_not() {
+        let heap = Fragmented::new(1024);
+        assert_eq!(heap.refused(PIECE / 4, 64), 0);
+        assert_eq!(heap.refused(PIECE, 64), 0);
+        assert_eq!(heap.refused(PIECE + 1, 64), 64);
+        assert_eq!(heap.refused(2 * PIECE, 64), 64);
+        assert_eq!(heap.refused(PIECE, 64), 0, "a refusal leaves the heap as it was");
+    }
+
+    /// The search gives the same answers as the released file's, so
+    /// only its cost can be told apart: it must not walk every free
+    /// piece of a heap to refuse. The assertion is on the ratio of two
+    /// times measured here, each the least of seven runs: about 1 now,
+    /// about 300 with the released file (113 us against 0.36 us).
+    #[test]
+    fn a_refusal_does_not_walk_the_free_pieces() {
+        let (few, many) = (Fragmented::new(16), Fragmented::new(64 << 10));
+        let (few, many) = (few.refusal(20_000), many.refusal(200));
+        println!("a refusal by a heap of 8 free pieces {few:?}, of 32,768 free pieces {many:?}");
+        assert!(many < few * 32, "8 free pieces {few:?}, 32,768 free pieces {many:?}");
     }
 }

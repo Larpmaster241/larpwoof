@@ -220,6 +220,15 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
+/// A directory offset that fits the entry's 32 bits, or `None` where the
+/// page lies past them in its copy: sections of [`SECTION`] and 4 MiB
+/// windows keep real offsets inside, so this guards a larger copy rather
+/// than changing reachable behaviour — such a page stays unmapped (the
+/// fault path) instead of wrapping to a wrong offset in its copy.
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
+}
+
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
@@ -361,12 +370,16 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
+                        // Past the directory's 32 bits the page stays
+                        // unmapped instead of wrapping to a wrong offset.
+                        if let Some(off) = directory_offset(at - first) {
+                            self.fill(
+                                at / PAGE,
+                                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                                off,
+                            );
+                            pages.push((at / PAGE) as u32);
+                        }
                     }
                     at += PAGE;
                 }
@@ -382,10 +395,20 @@ impl Memory {
         };
         let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
         if self.copy_number(page) == 0 {
+            let Some(off) = directory_offset(offset) else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        offset,
+                        "title memory by address: a page past the directory's 32-bit offsets is left unmapped"
+                    )
+                });
+                return Err("past the directory's 32-bit offsets");
+            };
             self.fill(
                 page,
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
+                off,
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
@@ -814,6 +837,14 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_offsets_fit_or_stay_unmapped() {
+        assert_eq!(directory_offset(0), Some(0));
+        assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
+        assert_eq!(directory_offset(1 << 32), None);
+        assert_eq!(directory_offset(u64::MAX), None);
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

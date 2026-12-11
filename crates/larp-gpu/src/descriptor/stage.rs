@@ -393,6 +393,8 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
+    /// As [`Kept::is_texture`].
+    is_texture: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -800,6 +802,9 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// It views a texture (`super::host::is_texture_view`), found at its
+    /// making: a bind asks it of every entry it takes.
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -1320,6 +1325,15 @@ impl Taken {
         }
     }
 
+    /// Whether its view is of a texture (`super::host::is_texture_view`),
+    /// as found at its making: with no look at the title's resource.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => live_ref(*f).is_texture,
+        }
+    }
+
     /// Its resolved copy, if it has one.
     pub(crate) fn answer(&self) -> Option<Answer<'_>> {
         fn r((copy, at, len): &Resolved) -> (&Arc<crate::shadow::Shadow>, u64, u64) {
@@ -1519,7 +1533,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1599,7 +1613,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1687,11 +1701,28 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let now = now();
     let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
+    if let Some(got) = lookup_shared(shared, key, now) {
+        return got;
+    }
+    if !make {
+        return Got::Gone;
+    }
+    let Some(view) = view_at(i, generation) else {
+        count(N::Gone);
+        return Got::Gone;
+    };
+    match make_kept(view, key) {
+        Ok(kept) => cache_shared_kept(shared, kept, key, now),
+        Err(got) => got,
+    }
+}
+
+fn lookup_shared(shared: &mut Map<Arc<Kept>>, key: u64, now: u64) -> Option<Got> {
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
         if !found.met.load(Acquire) {
             touch(&found.used, now);
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            return Some(Got::Staged(Taken::kept(found, Found::Fallback, false)));
         }
         // Out of its map and its index, it ends.
         let stale = shared.remove(&key);
@@ -1702,45 +1733,37 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
         drop(ranged);
         count(N::Stale);
     }
-    if !make {
-        return Got::Gone;
-    }
-    let Some(view) = view_at(i, generation) else {
-        count(N::Gone);
-        return Got::Gone;
-    };
-    match make_kept(view, key) {
-        Ok(kept) => {
-            if let Some((start, end)) = kept.range {
-                let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
-                // A change told while it was made (after the stamp) that
-                // meets it: this bind uses it, no other finds it, and it
-                // ends now, counted as moved ([`MOVED`]: the list that takes
-                // its word is taken again at its next bind). (A change told
-                // after this look finds it in `ranged` and says so on it.)
-                if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
-                    moved_now();
-                    count(N::MetWhileMade);
-                    retire(Ended::Kept(kept.clone()));
-                    return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
-                }
-                // (One left in the index under the record's words is in no
-                // map: no look finds it.)
-                let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
-                drop(ranged);
-                if let Some(was) = was {
-                    retire(Ended::Kept(was));
-                }
-            }
-            kept.used.store(now, Relaxed);
-            // (None is there: the map was found without one, under its lock.)
-            if let Some(was) = shared.insert(key, kept.clone()) {
-                retire(Ended::Kept(was));
-            }
-            Got::Staged(Taken::kept(&kept, Found::Fallback, true))
+    None
+}
+
+fn cache_shared_kept(shared: &mut Map<Arc<Kept>>, kept: Arc<Kept>, key: u64, now: u64) -> Got {
+    if let Some((start, end)) = kept.range {
+        let mut ranged = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner());
+        // A change told while it was made (after the stamp) that
+        // meets it: this bind uses it, no other finds it, and it
+        // ends now, counted as moved ([`MOVED`]: the list that takes
+        // its word is taken again at its next bind). (A change told
+        // after this look finds it in `ranged` and says so on it.)
+        if SEQ.load(SeqCst) != kept.stamp && met_since(kept.stamp, (start, end)) {
+            moved_now();
+            count(N::MetWhileMade);
+            retire(Ended::Kept(kept.clone()));
+            return Got::Staged(Taken::kept(&kept, Found::Fallback, true));
         }
-        Err(got) => got,
+        // (One left in the index under the record's words is in no
+        // map: no look finds it.)
+        let was = ranged.get_or_insert_with(Ranged::default).insert(key, kept.clone(), start, end);
+        drop(ranged);
+        if let Some(was) = was {
+            retire(Ended::Kept(was));
+        }
     }
+    kept.used.store(now, Relaxed);
+    // (None is there: the map was found without one, under its lock.)
+    if let Some(was) = shared.insert(key, kept.clone()) {
+        retire(Ended::Kept(was));
+    }
+    Got::Staged(Taken::kept(&kept, Found::Fallback, true))
 }
 
 /// Makes `view`'s host view in a staging slot, as a kept view of record
@@ -1789,7 +1812,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     };
     let range = range(&view);
     let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let buffer = is_buffer_kept(&view, range);
     if null {
         count(N::Nulls);
     } else {
@@ -1839,9 +1862,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
+        is_texture,
         key,
         range,
         stamp,
@@ -2030,6 +2055,7 @@ impl Mine {
             .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
             .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
+            is_texture: super::host::is_texture_view(&view),
             view,
             slot,
             index: heap.base + slot,
@@ -2118,15 +2144,23 @@ fn refused_kind(view: &View) -> usize {
     }
 }
 
+fn is_placed_texture(view: &View) -> bool {
+    matches!(view, View::Placed(_, resource, _) if resource[0] != BUFFER)
+}
+
+fn is_buffer_kept(view: &View, range: Option<(u64, u64)>) -> bool {
+    range.is_some() && !is_placed_texture(view)
+}
+
 /// The addresses whose changes ([`changed`]) `view` is made again for: the
 /// title memory a buffer view's host copy is found by; the address of a
-/// placed texture (for the title's texture events, and for
-/// `crate::formatviews`: a view in another format there is a view of the
-/// texture the host writes there, while one does); none for another view
-/// of a texture.
+/// placed texture (for the title's texture events, for `crate::formatviews`,
+/// and for placed texture UAVs resolved via `TARGETS_AT` / `uav_texture_at`:
+/// a view there may resolve to another texture or none); none for another
+/// view of a texture.
 fn range(view: &View) -> Option<(u64, u64)> {
     match view {
-        View::Placed(false, resource, desc) if resource[0] != BUFFER => {
+        View::Placed(_, resource, desc) if resource[0] != BUFFER => {
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             Some((address, address.saturating_add(1)))
         }
@@ -2499,7 +2533,7 @@ pub(crate) fn line(frames: f64) {
         for shared in &SHARED {
             if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
-                    let texture = super::host::is_texture_view(&k.view);
+                    let texture = super::host::is_texture_view(&k.view) || is_placed_texture(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
                     let copy = k.resolved.as_ref().map(|(copy, ..)| [copy.window(), copy.owned(), copy.fed()]);
                     (texture, unordered, k.range.map(|r| r.0), copy.unwrap_or([false; 3]))
@@ -2622,7 +2656,19 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
 
-    fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+    fn placed_view(unordered: bool, dimension: u32, address: u64, len: u64) -> View {
+        let mut resource = [0u32; 14];
+        resource[0] = dimension;
+        resource[4] = len as u32;
+        resource[5] = (len >> 32) as u32;
+        let mut desc = [0u32; 16];
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(unordered, resource, desc)
+    }
+
+    fn test_kept(view: View, key: u64, stamp: u64) -> Arc<Kept> {
+        let view_range = range(&view);
         Arc::new(Kept {
             staged: Staged {
                 slot: 0,
@@ -2631,10 +2677,11 @@ mod tests {
                 #[cfg(feature = "diagnostics")]
                 why: 0,
             },
-            view: View::Constant(0, 256),
+            is_texture: crate::descriptor::host::is_texture_view(&view),
+            view,
             key,
-            range,
-            stamp: 0,
+            range: view_range,
+            stamp,
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
@@ -2676,7 +2723,7 @@ mod tests {
         for slot in 0..2 {
             crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
         }
-        let mut kept = fake_kept(0, None);
+        let mut kept = test_kept(View::Constant(0, 256), 0, 0);
         let k = Arc::get_mut(&mut kept).unwrap();
         k.view = View::Shader(0, None);
         k.staged.index = heap.base;
@@ -2688,7 +2735,7 @@ mod tests {
         let set = FrameSet::new();
         set.add(heap, Framed {
             view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
-            range: (0, 256), stamp: 0, resolved: None, why: 0,
+            range: (0, 256), stamp: 0, resolved: None, why: 0, is_texture: false,
         }, Some(buffer.clone()));
         drop(set);
         assert!(heap.free.lock().unwrap().is_empty());
@@ -2699,237 +2746,92 @@ mod tests {
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
     }
 
-    fn init_page(table: &Table, page_idx: usize) {
-        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
-    }
+    #[test]
+    fn placed_texture_uav_has_address_range_and_is_not_classified_as_buffer() {
+        let addr2d = 0x0000_6D00_1000_0000u64;
+        let view2d = placed_view(true, 3, addr2d, 64);
+        assert_eq!(range(&view2d), Some((addr2d, addr2d + 1)));
+        assert!(is_placed_texture(&view2d));
+        assert!(!is_buffer_kept(&view2d, range(&view2d)));
 
-    fn put_entry(
-        table: &Table,
-        ranged: &Mutex<Option<Ranged<u32, u32>>>,
-        idx: u32,
-        used: u64,
-        key_val: u64,
-        range: Option<(u64, u64)>,
-    ) {
-        let e = table.entry(idx).expect("valid page index");
-        e.used.store(used, Relaxed);
-        e.key.store(key_val, Release);
-        if let Some((a, b)) = range {
-            ranged
-                .lock()
-                .unwrap()
-                .get_or_insert_with(Ranged::default)
-                .insert(idx, 1, a, b);
-        }
-        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+        let addr3d = 0x0000_6D00_2000_0000u64;
+        let view3d = placed_view(true, 4, addr3d, 16);
+        assert_eq!(range(&view3d), Some((addr3d, addr3d + 1)));
+        assert!(is_placed_texture(&view3d));
+        assert!(!is_buffer_kept(&view3d, range(&view3d)));
+
+        let addr_srv = 0x0000_6D00_3000_0000u64;
+        let view_srv = placed_view(false, 3, addr_srv, 64);
+        assert_eq!(range(&view_srv), Some((addr_srv, addr_srv + 1)));
+        assert!(is_placed_texture(&view_srv));
+        assert!(!is_buffer_kept(&view_srv, range(&view_srv)));
+
+        let addr_buf = 0x0000_6D00_4000_0000u64;
+        let view_buf = placed_view(true, BUFFER, addr_buf, 256);
+        assert_eq!(range(&view_buf), Some((addr_buf, addr_buf + 256)));
+        assert!(!is_placed_texture(&view_buf));
+        assert!(is_buffer_kept(&view_buf, range(&view_buf)));
     }
 
     #[test]
-    fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
-        let table = Table([const { OnceLock::new() }; PAGES]);
-        let ranged = Mutex::new(None);
-        let cursor = AtomicUsize::new(0);
+    fn placed_texture_uav_kept_is_invalidated_on_address_change_and_concurrent_change() {
+        let mut live = Live::default();
+        live.begin();
 
-        // Empty table returns 0 and leaves cursor unchanged.
-        let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
-        assert!(retired.is_empty());
+        let addr = 0x0000_6D00_5000_0000u64;
+        let view = placed_view(true, 3, addr, 64);
+        let key1 = 0xD165_2001_0000_0001u64;
+        let now = now();
+        let kept = test_kept(view.clone(), key1, SEQ.load(SeqCst));
 
-        // Sparse non-contiguous pages including the last page (`PAGES - 1`):
-        // 8 allocated pages -> 8.div_ceil(4) = 2 pages swept per call.
-        let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
-        for &p in &pages {
-            init_page(&table, p);
-            let idx = (p * PAGE) as u32;
-            put_entry(&table, &ranged, idx, 10, 1, Some((0x1000 + p as u64 * 0x100, 0x1080 + p as u64 * 0x100)));
-        }
+        let got = {
+            let mut guard = shard(key1).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            cache_shared_kept(shared, kept.clone(), key1, now)
+        };
+        assert!(matches!(got, Got::Staged(_)));
 
-        // 4 calls sweep 2 pages each = all 8 pages, wrapping cursor back to 0 after `PAGES - 1`.
-        let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
-        for (step, expected) in expected_batches.iter().enumerate() {
-            retired.clear();
-            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
-            assert_eq!(swept, 2, "step {step} swept wrong page count");
-            assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
-            for &p in expected {
-                let idx = (p * PAGE) as u32;
-                assert!(table.made(idx).unwrap().kept.lock().unwrap().is_none(), "page {p} not swept");
-            }
-        }
-        // After sweeping `PAGES - 1`, cursor wrapped cleanly to 0.
-        assert_eq!(cursor.load(Relaxed), 0);
-        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+        // Unchanged address continues to serve the cached Kept.
+        let hit = {
+            let mut guard = shard(key1).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            lookup_shared(shared, key1, now)
+        };
+        assert!(matches!(hit, Some(Got::Staged(_))));
+        assert!(!kept.met.load(Acquire));
 
-        // Repopulate page 0 and page 3: next sweep starts at 0 again and cleans them.
-        put_entry(&table, &ranged, 0, 10, 2, None);
-        put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
-        retired.clear();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
-        assert_eq!(retired.len(), 2);
-        assert_eq!(cursor.load(Relaxed), 4);
-    }
+        // Dropping/replacing a TARGETS_AT Resource at `addr` calls changed(addr, addr + 1).
+        let moved_before = moved();
+        changed(addr, addr + 1);
+        assert!(kept.met.load(Acquire), "RANGED_PLACED must invalidate placed texture UAV Kept");
+        assert!(moved() > moved_before);
 
-    #[test]
-    fn sweep_skips_ranged_lock_when_range_none_and_batches_past_reaped_from() {
-        let table_a = Table([const { OnceLock::new() }; PAGES]);
-        let table_b = Table([const { OnceLock::new() }; PAGES]);
-        let ranged_a = Mutex::new(None);
-        let ranged_b = Mutex::new(None);
-        let cursor_a = AtomicUsize::new(0);
-        let cursor_b = AtomicUsize::new(0);
+        // Next lookup evicts the stale Kept from SHARED and RANGED_PLACED.
+        let after = {
+            let mut guard = shard(key1).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            let got = lookup_shared(shared, key1, now);
+            assert!(!shared.contains_key(&key1));
+            got
+        };
+        assert!(after.is_none());
+        assert!(unranged(key1).is_none());
 
-        // 20 expired entries with `range == None` in `table_a`, and 20 in `table_b`.
-        for i in 0..20u32 {
-            put_entry(&table_a, &ranged_a, i, 10, 1, None);
-            put_entry(&table_b, &ranged_b, i, 10, 1, None);
-        }
+        // Concurrent change between make_kept stamp and RANGED_PLACED registration refuses caching.
+        let key2 = 0xD165_2001_0000_0002u64;
+        let stamp_before = SEQ.load(SeqCst);
+        changed(addr, addr + 1);
+        let kept2 = test_kept(view, key2, stamp_before);
+        let got2 = {
+            let mut guard = shard(key2).lock().unwrap_or_else(|e| e.into_inner());
+            let shared = guard.get_or_insert_with(Map::default);
+            let got = cache_shared_kept(shared, kept2, key2, now);
+            assert!(!shared.contains_key(&key2));
+            got
+        };
+        assert!(matches!(got2, Got::Staged(_)));
+        assert!(unranged(key2).is_none());
 
-        // Hold `ranged_a` across `sweep_table_incremental`: proves `range.is_none()` entries
-        // do NOT attempt to acquire `ranged.lock()`.
-        let _ranged_guard = ranged_a.lock().unwrap();
-        let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
-        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
-        drop(_ranged_guard);
-
-        assert_eq!(retired.len(), 40);
-        assert!(retired.len() >= REAPED_FROM);
-
-        // Single batched `Order::retire_batch` produces all 40 in one `ready` Vec >= REAPED_FROM.
-        let mut order = Order { serial: 5, live: BTreeSet::new(), ended: VecDeque::new() };
-        // While a live list exists, the batch waits together.
-        order.live.insert(5);
-        let ready_while_live = order.retire_batch(retired);
-        assert!(ready_while_live.is_empty());
-        assert_eq!(order.ended.len(), 40);
-
-        // When the live list ends, all 40 become ready as one batch >= REAPED_FROM.
-        order.live.remove(&5);
-        let ready = order.ready();
-        assert_eq!(ready.len(), 40);
-        assert!(ready.len() >= REAPED_FROM);
-    }
-
-    #[test]
-    #[ignore = "manual release benchmark"]
-    fn benchmark_stage_incremental_sweep() {
-        use std::hint::black_box;
-        use std::time::Instant;
-
-        fn percentiles_us(samples: &mut [u64]) -> (f64, f64, f64) {
-            samples.sort_unstable();
-            let pick = |pct: usize| -> f64 {
-                let idx = (samples.len() - 1) * pct / 100;
-                samples[idx] as f64 / 1000.0
-            };
-            (pick(50), pick(95), pick(99))
-        }
-
-        const ALLOC_PAGES: usize = 32;
-        const EXPIRED_PER_PAGE: usize = 8;
-        const ROUNDS: usize = 128;
-
-        // Baseline: full-table sweep + per-entry Order::retire_batch + unconditional ranged.lock().
-        let old_table = Table([const { OnceLock::new() }; PAGES]);
-        let old_ranged = Mutex::new(None);
-        for p in 0..ALLOC_PAGES {
-            init_page(&old_table, p);
-        }
-        let old_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
-        let mut old_samples = Vec::with_capacity(ROUNDS);
-        let mut old_allocs = 0usize;
-        let mut old_bytes = 0usize;
-        let mut old_max_pages = 0usize;
-        let mut old_max_retired = 0usize;
-
-        for round in 0..ROUNDS {
-            for p in 0..ALLOC_PAGES {
-                for j in 0..EXPIRED_PER_PAGE {
-                    let idx = (p * PAGE + j) as u32;
-                    put_entry(&old_table, &old_ranged, idx, 10, (round as u64) + 1, None);
-                }
-            }
-            let t0 = Instant::now();
-            let mut swept_pages = 0usize;
-            let mut retired_n = 0usize;
-            for (p, page) in old_table.0.iter().enumerate() {
-                let Some(page) = page.get() else { continue };
-                swept_pages += 1;
-                for (n, e) in page.iter().enumerate() {
-                    let used = e.used.load(Relaxed);
-                    if used == 0 {
-                        continue;
-                    }
-                    let key = e.key.load(Acquire);
-                    if key != 0 && (used + IDLE_FRAMES >= 100 || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
-                        continue;
-                    }
-                    let Ok(mut held) = e.kept.try_lock() else { continue };
-                    if e.key.load(Acquire) != 0 {
-                        continue;
-                    }
-                    e.used.store(0, Relaxed);
-                    e.view.store(std::ptr::null_mut(), Release);
-                    if let Some(kept) = held.take() {
-                        let ready = old_order.lock().unwrap().retire_batch(std::iter::once(Ended::Kept(kept)));
-                        old_allocs += 1;
-                        old_bytes += ready.capacity() * std::mem::size_of::<Ended>();
-                        retired_n += 1;
-                        black_box(ready);
-                    }
-                    if let Some(ranged) = old_ranged.lock().unwrap().as_mut() {
-                        ranged.remove((p * PAGE + n) as u32);
-                    }
-                }
-            }
-            old_max_pages = old_max_pages.max(swept_pages);
-            old_max_retired = old_max_retired.max(retired_n);
-            old_samples.push(t0.elapsed().as_nanos() as u64);
-        }
-
-        // Patched: quarter-page incremental sweep + batched Order::retire_batch.
-        let new_table = Table([const { OnceLock::new() }; PAGES]);
-        let new_ranged = Mutex::new(None);
-        for p in 0..ALLOC_PAGES {
-            init_page(&new_table, p);
-        }
-        let cursor = AtomicUsize::new(0);
-        let new_order = Mutex::new(Order { serial: 1, live: BTreeSet::new(), ended: VecDeque::new() });
-        let mut new_samples = Vec::with_capacity(ROUNDS);
-        let mut new_allocs = 0usize;
-        let mut new_bytes = 0usize;
-        let mut new_max_pages = 0usize;
-        let mut new_max_retired = 0usize;
-        let mut retired = Vec::with_capacity(ALLOC_PAGES * EXPIRED_PER_PAGE);
-
-        for round in 0..ROUNDS {
-            for p in 0..ALLOC_PAGES {
-                for j in 0..EXPIRED_PER_PAGE {
-                    let idx = (p * PAGE + j) as u32;
-                    put_entry(&new_table, &new_ranged, idx, 10, (round as u64) + 1, None);
-                }
-            }
-            let t0 = Instant::now();
-            retired.clear();
-            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, 100, &mut retired);
-            let retired_n = retired.len();
-            if !retired.is_empty() {
-                let ready = new_order.lock().unwrap().retire_batch(retired.drain(..));
-                new_allocs += 1;
-                new_bytes += ready.capacity() * std::mem::size_of::<Ended>();
-                black_box(ready);
-            }
-            new_max_pages = new_max_pages.max(swept_pages);
-            new_max_retired = new_max_retired.max(retired_n);
-            new_samples.push(t0.elapsed().as_nanos() as u64);
-        }
-
-        let (op50, op95, op99) = percentiles_us(&mut old_samples);
-        let (np50, np95, np99) = percentiles_us(&mut new_samples);
-        println!(
-            "synthetic_ab_stage_sweep ({ROUNDS} rounds, {ALLOC_PAGES} alloc pages x {EXPIRED_PER_PAGE} expired): \
-             old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
-             new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
-        );
+        live.end();
     }
 }

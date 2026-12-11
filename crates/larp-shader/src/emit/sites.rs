@@ -82,7 +82,7 @@ pub fn counted() -> bool {
 /// D3D12 ray flags.
 const FORCE_OPAQUE: u32 = 0x1;
 const FORCE_NON_OPAQUE: u32 = 0x2;
-const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
+pub(super) const ACCEPT_FIRST_HIT_AND_END_SEARCH: u32 = 0x4;
 const CULL_BACK_FACING_TRIANGLES: u32 = 0x10;
 const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
 
@@ -619,6 +619,7 @@ impl Synthetic {
             encoding: Encoding::Vop1,
             opcode: 0,
             words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
+            vgpr_base: (0, 0),
         }
     }
 

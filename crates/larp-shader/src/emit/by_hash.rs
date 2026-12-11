@@ -743,6 +743,10 @@ fn rules_digest_with_scoped(
         f.bytes(scoped_counted);
         any = true;
     }
+    if super::lower::legacy_mul_forms_enabled() {
+        f.u64(99);
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 

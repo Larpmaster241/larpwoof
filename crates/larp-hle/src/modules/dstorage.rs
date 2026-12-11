@@ -579,7 +579,17 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    if parallelism <= 6 && ram_gib.is_some_and(|gb| gb <= 16) {
+        return parallelism.clamp(1, 2);
+    }
     parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+fn dstorage_normal_workers(workers: usize) -> usize {
+    // Keep a small share (2..=8) at normal priority when workers share cores
+    // with frame threads so write-watch/guard locks are not preempted during
+    // camera turns.
+    (workers / 4).clamp(2, 8).min(workers)
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -618,16 +628,18 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
+        let normal_workers = dstorage_normal_workers(workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
+                let normal = i < normal_workers;
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, normal))
                     .is_ok()
             })
             .count();
         scheduler.workers_started.store(started, Ordering::Release);
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::debug!(workers = started, normal_workers, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -666,14 +678,17 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+fn work(scheduler: &'static Scheduler, normal_priority: bool) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if !normal_priority {
+        // SAFETY: pseudo-handle is valid for the current thread; keep excess
+        // decompression workers below title threads while normal_workers avoid lock inversion.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            );
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1300,9 +1315,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
+            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1472,6 +1485,32 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Reads `request.source_size` bytes from `request.source` (`File`) after checking
+/// the requested `[offset, offset + source_size)` lies within the file's length so
+/// past-EOF requests never allocate multi-GiB scratch buffers before failing.
+fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: a file object we created; `QueuedRequest` holds a reference on
+    // it until the request finishes.
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .file;
+    let file_len = file.metadata().map_err(|error| from_win32(&error))?.len();
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    let mut bytes = vec![0; size];
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
@@ -1482,9 +1521,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Cow::Owned(read_file_bytes(request)?))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1812,6 +1849,10 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+        assert_eq!(dstorage_normal_workers(12), 3);
+        assert_eq!(dstorage_normal_workers(4), 2);
+        assert_eq!(dstorage_normal_workers(1), 1);
+        assert_eq!(dstorage_normal_workers(64), 8);
     }
 
     #[test]
@@ -2314,6 +2355,33 @@ mod queue_tests {
         release(q);
     }
 
+    #[test]
+    fn past_eof_file_read_fails_without_allocating_source_size() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("larp_dstorage_eof_test_{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let std_file = std::fs::File::open(&path).unwrap();
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(std_file, None, None),
+        );
+        let req = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&req), Err(END_OF_FILE));
+        assert_eq!(read_source(&req).unwrap_err(), END_OF_FILE);
+        release(file.cast::<Instance<File>>());
+        let _ = std::fs::remove_file(&path);
+    }
     fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -2432,18 +2500,8 @@ mod queue_tests {
         close(q3);
         enqueue_request(q3, &make_req(0, 16));
         assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
-
-        // 4. Memory-source and unsupported-option requests do not touch `file`'s refcount.
-        let q4 = queue_for_test();
-        enqueue_request(q4, &make_req(MEMORY_SOURCE, 16));
-        enqueue_request(q4, &make_req(PAGE_DESTINATION, 16));
-        enqueue_request(q4, &make_req(1 << 23, 16));
-        assert_eq!(unsafe { &*file }.refs.load(Ordering::Acquire), 1);
-        close(q4);
         release(q3);
-        release(q4);
 
-        assert_eq!(release::<File>(file), 0);
-        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

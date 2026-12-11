@@ -55,7 +55,12 @@ impl Tdr {
 
 /// A DWORD value under [`KEY`]; `None` when it is missing or not a DWORD.
 fn dword(name: &str) -> Option<u32> {
-    let key = wide(KEY);
+    dword_at(KEY, name)
+}
+
+/// A DWORD value under `key`; `None` when it is missing or not a DWORD.
+pub(crate) fn dword_at(key: &str, name: &str) -> Option<u32> {
+    let key = wide(key);
     let name = wide(name);
     let mut value = 0u32;
     let mut size = size_of::<u32>() as u32;

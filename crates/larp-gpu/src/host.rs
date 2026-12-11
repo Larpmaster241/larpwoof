@@ -2042,7 +2042,6 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    crate::tdr::note_removal();
     let line = match LINE.try_lock() {
         Ok(line) => line,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -15244,7 +15243,7 @@ pub(crate) fn frames_generated() {
     }
     let output = ((size >> 32) as u32, size as u32);
     if let Some(warning) =
-        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client, crate::output_mode::output_sizes()))
+        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client, &[]))
         && !SAID.swap(true, Ordering::Relaxed)
     {
         tracing::warn!("{warning}");

@@ -20,7 +20,6 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
-mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
@@ -169,18 +168,6 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
-/// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
-    /// frames are not reset as a hung GPU. Setting needs Administrator and a
-    /// restart of Windows.
-    #[cfg(windows)]
-    Tdr {
-        /// Seconds the GPU may take before Windows resets it (2 to 60).
-        #[arg(long, value_name = "SECONDS")]
-        delay: Option<u32>,
-        /// Delete both values, back to Windows' defaults.
-        #[arg(long, conflicts_with = "delay")]
-        reset: bool,
-    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -279,13 +266,7 @@ fn main() -> Result<()> {
             // `DllMain`, so `LARP_HOST_NAME` (see `host_name::apply`) has to
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
-let own = nvprofile::own_name();
-            // After a run that ended in a device removal with a short GPU
-            // timeout: offer to raise it (`tdr_cmd.rs`).
-            #[cfg(windows)]
-            if execute {
-                tdr_cmd::offer(std::env::current_exe().ok().as_deref());
-            }
+            let own = nvprofile::own_name();
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let heap = nvprofile::query_heap_mb(&own);
@@ -312,8 +293,6 @@ let own = nvprofile::own_name();
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
-        #[cfg(windows)]
-        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
@@ -405,62 +384,12 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
-    // The pipeline folder as `larp run` picks it (`run::pipelines_dir`),
-    // shown without making it. Its settings file is the title's, named by
-    // the game folder's manifest.
-    let settings = cfg.game_dir.as_deref().and_then(|game| {
-        let manifest = std::fs::read_to_string(game.join("MicrosoftGame.config")).ok()?;
-        let title = larp_hle::runtime::Title::from_manifest(&manifest);
-        Some(cfg.data_dir.join(format!("{:08X}", title.id)).join("settings.ini"))
-    });
-    let setting = settings.as_deref().and_then(|s| larp_hle::settings::layer_value(s, "pipeline_cache_dir"));
-    let env = std::env::var_os("LARP_PIPELINE_CACHE_DIR");
-    let (pipelines, from) = pipelines_shown(&cfg.cache_dir, env.as_deref(), setting.as_deref(), settings.as_deref());
-    println!("pipelines   : {}  ({from})", pipelines.display());
-    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir, &pipelines]) {
+    for p in cfg.game_dir.iter().chain([&cfg.cache_dir, &cfg.data_dir]) {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
     }
     Ok(())
-}
-
-/// The pipeline folder `larp run` uses and what chose it
-/// (`larp_core::config::pipelines_override`: the environment's, then the
-/// title's settings file `settings`, else the cache's `pipelines`). A
-/// folder `larp run` cannot make or finds inside the source tree is said
-/// there, and the cache's is used.
-fn pipelines_shown(
-    cache_dir: &std::path::Path,
-    env: Option<&std::ffi::OsStr>,
-    setting: Option<&str>,
-    settings: Option<&std::path::Path>,
-) -> (std::path::PathBuf, String) {
-    use larp_core::config::{PipelinesFrom, pipelines_override};
-    match pipelines_override(env, setting) {
-        Some((dir, PipelinesFrom::Env)) => (dir, "from LARP_PIPELINE_CACHE_DIR".to_owned()),
-        Some((dir, PipelinesFrom::Settings)) => (
-            dir,
-            format!("from pipeline_cache_dir in {}", settings.map_or("settings.ini".into(), |s| s.display().to_string())),
-        ),
-        None => (cache_dir.join("pipelines"), "the cache's pipelines folder, the default".to_owned()),
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn config_shows_the_pipeline_folder_run_uses() {
-    use std::ffi::OsStr;
-    use std::path::Path;
-    let cache = Path::new(r"D:\cache");
-    let ini = Path::new(r"D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new(r"E:\pc")), Some(r"F:\pc"), Some(ini));
-    assert_eq!((dir.as_path(), from.as_str()), (Path::new(r"E:\pc"), "from LARP_PIPELINE_CACHE_DIR"));
-    let (dir, from) = pipelines_shown(cache, Some(OsStr::new("")), Some(r"F:\pc"), Some(ini));
-    assert_eq!(dir, Path::new(r"F:\pc"));
-    assert_eq!(from, r"from pipeline_cache_dir in D:\data\7952987A\settings.ini");
-    let (dir, from) = pipelines_shown(cache, None, None, Some(ini));
-    assert_eq!((dir, from.as_str()), (cache.join("pipelines"), "the cache's pipelines folder, the default"));
 }
 
 #[cfg(test)]

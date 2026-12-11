@@ -293,16 +293,8 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    // Every thread's stack at the first report, not only at
-                    // the second: a stall that ends before three times
-                    // `LARP_STALL_S` (a tester's 20.7 s gap on a 20 s
-                    // threshold, whose submitting thread sat between
-                    // submissions while a DirectStorage thread held the
-                    // guards' lock) is the one whose waiter needs naming,
-                    // and the stacks name it. Once per run either way
-                    // ([`stacks`]).
-                    if said <= 2 {
-                        stacks(if said == 1 { "no frame for a while" } else { "still no frame" });
+                    if said == 2 {
+                        stacks("still no frame");
                     }
                 }
             }
